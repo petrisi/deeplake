@@ -102,6 +102,48 @@ pub fn keep_copy(path: &str, session_dir: &Path) -> Option<String> {
     Some(dest.display().to_string())
 }
 
+/// Text stand-in for an image, for models without vision: written once per image content by a
+/// vision model, kept in `<cache>/deeplake/image-text/<sha256>.txt` so requests stay identical.
+fn text_dir() -> Option<std::path::PathBuf> {
+    dl_dirs::cache_dir().map(|d| d.join("deeplake").join("image-text"))
+}
+
+fn content_hash(path: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The cached description of an image, if one was written.
+pub fn description(path: &str) -> Option<String> {
+    let f = text_dir()?.join(format!("{}.txt", content_hash(path)?));
+    std::fs::read_to_string(f).ok()
+}
+
+pub fn save_description(path: &str, text: &str) {
+    if let (Some(d), Some(h)) = (text_dir(), content_hash(path)) {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join(format!("{h}.txt")), text);
+    }
+}
+
+/// Images in `messages` (local files) that have no description yet.
+pub fn undescribed(messages: &[dl_provider::Message]) -> Vec<String> {
+    let mut v: Vec<String> = messages
+        .iter()
+        .flat_map(|m| m.images.iter())
+        .filter(|p| !p.starts_with("data:") && !p.starts_with("http://") && !p.starts_with("https://"))
+        .filter(|p| description(p).is_none())
+        .cloned()
+        .collect();
+    v.dedup();
+    v
+}
+
+pub const DESCRIBE_PROMPT: &str = "Describe this image for a reader who cannot see it. Transcribe all visible text \
+    verbatim (code, error messages, labels, UI text). Then describe layout, UI elements and their state, diagrams, \
+    charts with their values, colours and anything notable. Be complete and factual; no preamble.";
+
 /// Turn image paths in messages into data URIs (vision models) or a text note (others).
 /// `tool_images`: the model accepts images inside tool results; when false, each batch of tool
 /// results passes its images on in one labelled notice after the batch.
@@ -111,12 +153,12 @@ pub fn prepare(messages: &mut Vec<dl_provider::Message>, vision: bool, tool_imag
     }
     for m in messages.iter_mut().filter(|m| !m.images.is_empty()) {
         if !vision {
-            let n = m.images.len();
-            m.images.clear();
-            m.content.push_str(&format!(
-                "\n[{n} image(s) not shown: the current model has no vision. Switch to a vision model (/model deepseek-flash) \
-                 or delegate to a subagent.]"
-            ));
+            for p in std::mem::take(&mut m.images) {
+                match description(&p) {
+                    Some(d) => m.content.push_str(&format!("\n[image {}: shown to you as text, written by a vision model]\n{d}", display_name(&p))),
+                    None => m.content.push_str(&format!("\n[image {} not shown: no description available]", display_name(&p))),
+                }
+            }
             continue;
         }
         let mut ok = vec![];

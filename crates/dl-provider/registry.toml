@@ -34,3 +34,4 @@ main = "deepseek-v4-pro"
 compact = "deepseek-flash"
 subagent = "deepseek-flash"
 digest = "deepseek-flash"
+vision = "deepseek-flash"   # describes images for models without vision

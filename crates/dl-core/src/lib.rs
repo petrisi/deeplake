@@ -1019,6 +1019,52 @@ impl Agent {
         }
     }
 
+    /// Models without vision get images as text: describe new ones with the `vision` role model.
+    async fn describe_images(&mut self, messages: &[dl_provider::Message]) {
+        let todo = vision::undescribed(messages);
+        if todo.is_empty() {
+            return;
+        }
+        let reg = models::registry();
+        let Some(model) = reg.role("vision").map(String::from).or_else(|| reg.models.iter().find(|m| m.vision).map(|m| m.id.clone())) else { return };
+        for path in todo {
+            self.emit(Event::State(AgentState::RunningTool(format!("describing image with {model}"))));
+            let mut msg = dl_provider::Message::user(vision::DESCRIBE_PROMPT);
+            msg.images = vision::data_uri(&path).into_iter().collect();
+            if msg.images.is_empty() {
+                continue;
+            }
+            let mut extra = serde_json::Map::new();
+            extra.insert("thinking".into(), serde_json::json!({"type": "disabled"}));
+            let req = ChatRequest { model: model.clone(), messages: vec![msg], tools: vec![], extra, replay_reasoning: false };
+            let mut rx = self.provider.stream_chat(req);
+            let (mut text, mut usage) = (String::new(), None);
+            let got = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        Ok(StreamEvent::TextDelta(t)) => text.push_str(&t),
+                        Ok(StreamEvent::Usage(u)) => usage = Some(u),
+                        Ok(_) => {}
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            if let Some(u) = usage {
+                self.total.add(&u);
+                self.record(Entry::Usage { model: model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached: None });
+                self.emit(Event::Usage { last: u, total: self.total.clone() });
+            }
+            match got {
+                Ok(Ok(())) if !text.trim().is_empty() => vision::save_description(&path, text.trim()),
+                Ok(Err(e)) => self.emit(Event::Notice(format!("image description failed: {e}"))),
+                _ => self.emit(Event::Notice("image description failed: no text".into())),
+            }
+        }
+        self.emit(Event::State(AgentState::Waiting));
+    }
+
     fn system_prompt(&self) -> String {
         format!(
             "You are deeplake, an interactive coding and system-maintenance agent running in the user's terminal.\n\
@@ -1046,6 +1092,9 @@ impl Agent {
         let expected_cached = self.before_request();
         let started = std::time::Instant::now();
         let mut messages = project(&self.log.entries, &self.system_prompt());
+        if !info.map(|i| i.vision).unwrap_or(false) {
+            self.describe_images(&messages).await;
+        }
         vision::prepare(&mut messages, info.map(|i| i.vision).unwrap_or(false), info.map(|i| i.tool_images).unwrap_or(true));
         self.last_request_chars = message_chars(&messages);
         let req = ChatRequest {
@@ -2210,6 +2259,47 @@ mod tests {
             }
         }
         panic!("no reply to {text:?}");
+    }
+
+    #[tokio::test]
+    async fn images_reach_models_without_vision_as_text() {
+        // A unique picture, so the description cache starts empty for it.
+        let d = std::env::temp_dir().join(format!("dl-desc-{}", new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let img = d.join("shot.png");
+        let seed = std::process::id() as u8;
+        image::RgbImage::from_fn(16, 16, |x, y| image::Rgb([x as u8 ^ seed, y as u8, 7])).save(&img).unwrap();
+        let path = img.display().to_string();
+        assert!(vision::description(&path).is_none());
+        let mut c = cfg();
+        c.model = "deepseek-v4-pro".into();
+        c.sessions_dir = Some(d.join("s"));
+        let mut h = spawn(Arc::new(MockProvider { delay: Duration::from_millis(1) }), c);
+        h.commands.send(Command::SubmitWithImages("what is this?".into(), vec![path.clone()])).unwrap();
+        let mut described = false;
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
+            described |= matches!(&e, Event::State(AgentState::RunningTool(t)) if t.starts_with("describing image"));
+            if matches!(e, Event::AssistantDone { .. }) {
+                break;
+            }
+        }
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        assert!(described);
+        let desc = vision::description(&path).expect("description cached");
+        assert!(desc.contains("Mock reply"), "{desc}");
+        // The request text carries it in place of the image.
+        let mut msgs = vec![dl_provider::Message { images: vec![path.clone()], ..dl_provider::Message::user("look") }];
+        vision::prepare(&mut msgs, false, true);
+        assert!(msgs[0].images.is_empty() && msgs[0].content.contains("shown to you as text") && msgs[0].content.contains("Mock reply"));
+        // The description's cost is in the log under the vision model.
+        let log = std::fs::read_dir(d.join("s")).unwrap().next().unwrap().unwrap().path();
+        assert!(sessions::load_entries(&log).unwrap().iter().any(|e| matches!(e, Entry::Usage { model, .. } if model == "deepseek-flash")));
+        let _ = std::fs::remove_file(dl_dirs::cache_dir().unwrap().join("deeplake").join("image-text").join(format!("{}.txt", {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(std::fs::read(&img).unwrap()).iter().map(|b| format!("{b:02x}")).collect::<String>()
+        })));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[derive(Debug)]
