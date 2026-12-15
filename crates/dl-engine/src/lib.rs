@@ -86,6 +86,8 @@ pub(crate) enum Req {
     Dismiss { project: String, name: String, reply: oneshot::Sender<Result<String, String>> },
     Message { from: AgentKey, to: Vec<String>, text: String, reply: oneshot::Sender<Result<String, String>> },
     List { project: String, reply: oneshot::Sender<Result<String, String>> },
+    Rename { project: String, name: String, reply: oneshot::Sender<Result<String, String>> },
+    Delete { project: String, reply: oneshot::Sender<Result<String, String>> },
     OwnerInput { key: AgentKey, text: String, images: Vec<String> },
     Core { key: AgentKey, cmd: Command },
     SetPaused(bool),
@@ -133,6 +135,15 @@ impl EngineHandle {
     /// Any other core command (cancel, queue edits, compaction, …).
     pub fn command(&self, key: &AgentKey, cmd: Command) {
         let _ = self.tx.send(Req::Core { key: key.clone(), cmd });
+    }
+
+    pub async fn rename_project(&self, project: &str, name: &str) -> Result<String, String> {
+        self.ask(|reply| Req::Rename { project: project.into(), name: name.into(), reply }).await
+    }
+
+    /// Stop the project's agents and forget the project. Its folder and session logs are kept.
+    pub async fn delete_project(&self, project: &str) -> Result<String, String> {
+        self.ask(|reply| Req::Delete { project: project.into(), reply }).await
     }
 
     pub fn set_paused(&self, p: bool) {
@@ -243,6 +254,12 @@ impl Engine {
             Req::List { project, reply } => {
                 let _ = reply.send(self.list(&project));
             }
+            Req::Rename { project, name, reply } => {
+                let _ = reply.send(self.rename(&project, name));
+            }
+            Req::Delete { project, reply } => {
+                let _ = reply.send(self.delete(&project));
+            }
             Req::OwnerInput { key, text, images } => self.owner_input(&key, text, images),
             Req::Core { key, cmd } => self.send(&key, cmd),
             Req::SetPaused(p) => {
@@ -306,20 +323,10 @@ impl Engine {
             // Primary first: it is the one that may run memory catch-up.
             let mut agents = agents;
             agents.sort_by_key(|a| a.role != Role::Primary);
+            // Agents come back idle: the owner decides what continues.
             for a in agents {
                 let resume = a.session.clone().filter(|p| p.exists());
-                let interrupted = resume.as_deref().is_some_and(was_mid_turn);
                 self.start_core(&id, &a.name, a.role, resume, None);
-                if interrupted {
-                    self.send(
-                        &AgentKey::new(&id, &a.name),
-                        Command::Deliver {
-                            source: UserSource::Notice,
-                            text: format!("{} deeplake was restarted while you were working. Continue where you left off.", dl_core::log::NOTICE),
-                            wake: true,
-                        },
-                    );
-                }
             }
         }
         self.changed();
@@ -386,6 +393,29 @@ impl Engine {
         }
         self.changed();
         Ok(format!("dismissed `{name}`"))
+    }
+
+    fn rename(&mut self, project: &str, name: String) -> Result<String, String> {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("a project needs a name".into());
+        }
+        let p = self.projects.get_mut(project).ok_or("no such project")?;
+        p.file.name = name.clone();
+        self.store.save_project(&p.file).map_err(|e| e.to_string())?;
+        self.changed();
+        Ok(name)
+    }
+
+    /// Remove a project from deeplake: its agents stop; its folder and session logs stay.
+    fn delete(&mut self, project: &str) -> Result<String, String> {
+        let p = self.projects.remove(project).ok_or("no such project")?;
+        for l in p.live.values() {
+            let _ = l.commands.send(Command::Shutdown);
+        }
+        self.store.delete_project(project).map_err(|e| e.to_string())?;
+        self.changed();
+        Ok(p.file.name)
     }
 
     fn active_names(&self, project: &str) -> Vec<String> {
@@ -550,22 +580,6 @@ async fn forward(
     }
     let _ = (&mut core.task).await;
     let _ = engine.tx.send(Req::Ended { key });
-}
-
-/// The last turn in a session log did not finish: a user message or tool result with no
-/// assistant reply after it, or an interrupted reply.
-fn was_mid_turn(path: &std::path::Path) -> bool {
-    use dl_core::log::Entry;
-    let Ok(entries) = dl_core::sessions::load_entries(path) else { return false };
-    for e in entries.iter().rev() {
-        match e {
-            Entry::Assistant { interrupted, tool_calls, .. } => return *interrupted || !tool_calls.is_empty(),
-            Entry::ToolResult { .. } => return true,
-            Entry::User { source, .. } => return !matches!(source, UserSource::Shell | UserSource::Hint),
-            _ => continue,
-        }
-    }
-    false
 }
 
 fn state_label(s: &AgentState) -> &'static str {

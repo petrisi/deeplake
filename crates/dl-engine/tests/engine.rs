@@ -132,6 +132,14 @@ async fn project_lifecycle() {
     assert_eq!(agents, vec![("primary".to_string(), false), ("w1".to_string(), true)]);
     assert!(eng2.is_paused());
     wait_for(&mut rx2, "primary history", |e| matches!(e, EngineEvent::Core(k, Event::History(h)) if k.agent == PRIMARY && !h.is_empty())).await;
+    // Restored agents stay idle: nothing continues by itself.
+    eng2.set_paused(false);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(eng2.busy().is_empty(), "{:?}", eng2.busy());
+    // Delete forgets the project; its folder stays.
+    eng2.delete_project(&id).await.unwrap();
+    assert!(Store::new(dir.join("ws")).load_projects().is_empty());
+    assert!(dir.join("projects").join("demo").is_dir());
     eng2.shutdown();
     wait_for(&mut rx2, "stopped again", |e| matches!(e, EngineEvent::Stopped)).await;
     let _ = std::fs::remove_dir_all(&dir);

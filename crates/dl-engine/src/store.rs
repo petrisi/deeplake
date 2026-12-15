@@ -75,6 +75,13 @@ impl Store {
         write_atomic(&self.projects_dir().join(format!("{}.json", p.id)), &serde_json::to_string_pretty(p)?)
     }
 
+    pub fn delete_project(&self, id: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.projects_dir().join(format!("{id}.json"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     pub fn load_workspace(&self) -> WorkspaceFile {
         std::fs::read_to_string(self.dir.join("workspace.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }

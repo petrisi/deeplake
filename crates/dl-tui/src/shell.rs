@@ -49,6 +49,7 @@ enum Quit {
 
 pub enum UiMsg {
     Created(Result<String, String>),
+    Done(Result<String, String>),
 }
 
 pub struct Shell {
@@ -61,6 +62,12 @@ pub struct Shell {
     sel_agent: usize,
     paused: bool,
     form: Option<Form>,
+    /// Renaming a project: (id, new name being typed).
+    rename: Option<(String, String)>,
+    /// Asking before deleting this project.
+    confirm_delete: Option<String>,
+    /// Deleted projects: late events from their stopping agents are ignored.
+    deleted: HashSet<String>,
     quit: Quit,
     /// Agents that finished a turn while not shown.
     unseen: HashSet<AgentKey>,
@@ -120,6 +127,9 @@ impl Shell {
             sel_agent: 0,
             paused: true,
             form: None,
+            rename: None,
+            confirm_delete: None,
+            deleted: HashSet::new(),
             quit: Quit::No,
             unseen: HashSet::new(),
             flash: None,
@@ -146,6 +156,7 @@ impl Shell {
 
     pub fn on_engine(&mut self, ev: EngineEvent) {
         match ev {
+            EngineEvent::Core(k, _) | EngineEvent::Approval(k, _) if self.deleted.contains(&k.project) => {}
             EngineEvent::Core(k, ev) => {
                 if matches!(ev, dl_core::Event::AssistantDone { .. }) && self.screen != Screen::Agent(k.clone()) {
                     self.unseen.insert(k.clone());
@@ -161,6 +172,8 @@ impl Shell {
             }
             EngineEvent::Changed(s) => {
                 self.snapshot = s;
+                let ids: HashSet<String> = self.snapshot.projects.iter().map(|p| p.id.clone()).collect();
+                self.views.retain(|k, _| ids.contains(&k.project) || !self.deleted.contains(&k.project));
                 let keys: Vec<AgentKey> = self.snapshot.projects.iter().flat_map(|p| p.agents.iter().map(|a| AgentKey::new(&p.id, &a.name))).collect();
                 for k in keys {
                     self.view(&k);
@@ -188,6 +201,10 @@ impl Shell {
                     f.busy = false;
                 }
             }
+            UiMsg::Done(r) => match r {
+                Ok(m) => self.say(m),
+                Err(e) => self.say(format!("error: {e}")),
+            },
         }
     }
 
@@ -313,6 +330,34 @@ impl Shell {
         self.form = Some(f);
     }
 
+    fn start_rename(&mut self) {
+        if let Some(id) = self.current_project() {
+            let name = self.project_name(&id);
+            self.rename = Some((id, name));
+        }
+    }
+
+    fn do_rename(&mut self, id: String, name: String) {
+        let (engine, tx) = (self.engine.clone(), self.ui_tx.clone());
+        tokio::spawn(async move {
+            let r = engine.rename_project(&id, &name).await.map(|n| format!("renamed to {n}"));
+            let _ = tx.send(UiMsg::Done(r));
+        });
+    }
+
+    fn do_delete(&mut self, id: String) {
+        self.deleted.insert(id.clone());
+        self.views.retain(|k, _| k.project != id);
+        self.unseen.retain(|k| k.project != id);
+        self.screen = Screen::Projects;
+        self.sel_project = 0;
+        let (engine, tx) = (self.engine.clone(), self.ui_tx.clone());
+        tokio::spawn(async move {
+            let r = engine.delete_project(&id).await.map(|n| format!("deleted project {n} (its folder is kept)"));
+            let _ = tx.send(UiMsg::Done(r));
+        });
+    }
+
     fn run_shell_cmd(&mut self, cmd: &str) {
         let mut parts = cmd.split_whitespace();
         match parts.next().unwrap_or("") {
@@ -337,7 +382,16 @@ impl Shell {
                     let name: Vec<&str> = parts.collect();
                     self.open_form(&name.join(" "));
                 }
-                _ => self.say("usage: /project new [name]"),
+                Some("rename") => {
+                    let name: Vec<&str> = parts.collect();
+                    match self.current_project() {
+                        Some(id) if !name.is_empty() => self.do_rename(id, name.join(" ")),
+                        Some(_) => self.start_rename(),
+                        None => self.say("no project selected"),
+                    }
+                }
+                Some("delete") => self.confirm_delete = self.current_project(),
+                _ => self.say("usage: /project new [name] · /project rename [name] · /project delete"),
             },
             "agent" => match (parts.next(), self.current_project()) {
                 (Some(n), Some(p)) if self.agents_of(&p).iter().any(|k| k.agent == n) => self.open_agent(AgentKey::new(&p, n)),
@@ -396,6 +450,33 @@ impl Shell {
             self.form_key(k);
             return;
         }
+        if let Some(id) = self.confirm_delete.clone() {
+            match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.confirm_delete = None;
+                    self.do_delete(id);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.confirm_delete = None,
+                _ => {}
+            }
+            return;
+        }
+        if let Some((id, text)) = self.rename.as_mut() {
+            match k.code {
+                KeyCode::Enter if !text.trim().is_empty() => {
+                    let (id, name) = (id.clone(), text.trim().to_string());
+                    self.rename = None;
+                    self.do_rename(id, name);
+                }
+                KeyCode::Esc => self.rename = None,
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char(c) if !ctrl => text.push(c),
+                _ => {}
+            }
+            return;
+        }
         match k.code {
             KeyCode::F(5) => {
                 self.screen = Screen::Projects;
@@ -436,6 +517,8 @@ impl Shell {
                         self.open_pool(id);
                     }
                     KeyCode::Char('n') if !ctrl => self.open_form(""),
+                    KeyCode::Char('r') if !ctrl && n > 0 => self.start_rename(),
+                    KeyCode::Char('d') if !ctrl && n > 0 => self.confirm_delete = self.current_project(),
                     KeyCode::Char('q') if !ctrl => self.request_quit(),
                     KeyCode::Char('c') | KeyCode::Char('d') if ctrl => self.request_quit(),
                     _ => {}
@@ -543,6 +626,35 @@ impl Shell {
         if self.form.is_some() {
             self.draw_form(f, area);
         }
+        if let Some((_, text)) = &self.rename {
+            let r = Self::centered(area, 70, 4);
+            f.render_widget(Clear, r);
+            let block = Block::default().borders(Borders::ALL).border_type(BorderType::Double).border_style(Style::default().fg(ACCENT)).title(" Rename project ");
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            f.render_widget(Paragraph::new(vec![Line::raw(format!("{text}▏")), Line::styled("Enter rename · Esc cancel", Style::default().fg(DIM))]), inner);
+        }
+        if let Some(id) = &self.confirm_delete {
+            let name = self.project_name(id);
+            let root = self.snapshot.projects.iter().find(|p| &p.id == id).map(|p| p.root.display().to_string()).unwrap_or_default();
+            let lines = vec![
+                Line::raw(format!("Delete project \"{name}\" from deeplake?")),
+                Line::raw("Its agents stop now. The folder and its files are kept:"),
+                Line::styled(format!("  {root}"), Style::default().fg(DIM)),
+                Line::from(vec![
+                    Span::styled(" y ", Style::default().fg(Color::Black).bg(ERR)),
+                    Span::raw(" delete   "),
+                    Span::styled(" n ", Style::default().fg(Color::Black).bg(OK)),
+                    Span::raw(" keep (Esc)"),
+                ]),
+            ];
+            let r = Self::centered(area, 76, 6);
+            f.render_widget(Clear, r);
+            let block = Block::default().borders(Borders::ALL).border_type(BorderType::Double).border_style(Style::default().fg(ERR)).title(" Delete project ");
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            f.render_widget(Paragraph::new(lines), inner);
+        }
         match self.quit {
             Quit::Confirm => self.draw_quit_confirm(f, area),
             Quit::Stopping(t) => self.draw_stopping(f, area, t),
@@ -628,7 +740,7 @@ impl Shell {
         let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(1), Constraint::Length(1)]).split(inner);
         f.render_widget(Paragraph::new(lines), rows[0]);
         f.render_widget(
-            Paragraph::new(Line::styled("↑↓ select · Enter open · n new project · F9 next waiting · F10 pause/resume · q quit", Style::default().fg(DIM))),
+            Paragraph::new(Line::styled("↑↓ select · Enter open · n new · r rename · d delete · F9 next waiting · F10 pause/resume · q quit", Style::default().fg(DIM))),
             rows[1],
         );
     }
@@ -885,6 +997,20 @@ mod tests {
         sh.on_term(key(KeyCode::Enter));
         sh.on_term(key(KeyCode::Enter));
         assert!(matches!(sh.screen, Screen::Agent(_)));
+
+        // Rename and delete from the projects screen.
+        sh.on_term(key(KeyCode::F(5)));
+        sh.on_term(key(KeyCode::Char('r')));
+        typ(&mut sh, " 2");
+        sh.on_term(key(KeyCode::Enter));
+        pump(&mut sh, &mut ev, &mut ui, "renamed", |s| s.snapshot.projects.first().is_some_and(|p| p.name == "Demo Report 2")).await;
+        sh.on_term(key(KeyCode::Char('d')));
+        let sc = screen(&mut sh);
+        assert!(sc.contains("Delete project \"Demo Report 2\"") && sc.contains("folder and its files are kept"), "{sc}");
+        sh.on_term(key(KeyCode::Char('y')));
+        pump(&mut sh, &mut ev, &mut ui, "deleted", |s| s.snapshot.projects.is_empty() && s.engine.busy().is_empty()).await;
+        assert!(dir.join("projects").join("demo-report").is_dir(), "the folder stays");
+        assert!(screen(&mut sh).contains("No projects yet"));
 
         // Quit from an idle workspace: no question, steps finish, everything stops.
         pump(&mut sh, &mut ev, &mut ui, "idle", |s| s.engine.busy().is_empty()).await;

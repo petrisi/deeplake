@@ -10,11 +10,11 @@ Status: early development.
 
 `deeplake` opens the projects screen. Each project has a folder and a primary agent; the primary
 can start more agents (`team` tool) and agents talk to each other (`message` tool). All projects
-keep running in the background while another one is shown. State is saved; deeplake starts paused.
+keep running in the background while another one is shown. State is saved; deeplake starts paused with every agent idle.
 
 | Key | Action |
 |---|---|
-| n | new project (projects screen) |
+| n / r / d | new / rename / delete project (projects screen; delete keeps the folder) |
 | Enter / Esc | open / back |
 | F5 / F6 | projects / agents of this project |
 | F7 / F8 | previous / next agent |
