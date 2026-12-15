@@ -1,5 +1,6 @@
 //! Project mode: projects → agent pool → agent session, over one engine.
 
+use crate::editor::Editor;
 use crate::app::{ACCENT, App, DIM, ERR, OK, SPINNER, WARN, fmt_cost, price_tag};
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use dl_core::AgentState;
@@ -41,10 +42,10 @@ pub enum Screen {
 }
 
 struct Form {
-    name: String,
-    folder: String,
+    name: Editor,
+    folder: Editor,
     folder_edited: bool,
-    task: String,
+    task: Editor,
     field: usize,
     error: Option<String>,
     busy: bool,
@@ -87,7 +88,7 @@ pub struct Shell {
     paused: bool,
     form: Option<Form>,
     /// Renaming a project: (id, new name being typed).
-    rename: Option<(String, String)>,
+    rename: Option<(String, Editor)>,
     /// Asking before deleting this project.
     confirm_delete: Option<String>,
     /// Deleted projects: late events from their stopping agents are ignored.
@@ -446,15 +447,21 @@ impl Shell {
     }
 
     fn open_form(&mut self, name: &str) {
-        let mut f = Form { name: name.to_string(), folder: String::new(), folder_edited: false, task: String::new(), field: if name.is_empty() { 0 } else { 2 }, error: None, busy: false };
-        f.folder = self.opts.base_dir.join(slug(name)).display().to_string();
-        self.form = Some(f);
+        let field = |t: &str| {
+            let mut e = Editor::new();
+            e.set_text(t);
+            e
+        };
+        let folder = self.opts.base_dir.join(slug(name)).display().to_string();
+        self.form = Some(Form { name: field(name), folder: field(&folder), folder_edited: false, task: Editor::new(), field: if name.is_empty() { 0 } else { 2 }, error: None, busy: false });
     }
 
     fn start_rename(&mut self) {
         if let Some(id) = self.current_project() {
             let name = self.project_name(&id);
-            self.rename = Some((id, name));
+            let mut e = Editor::new();
+            e.set_text(&name);
+            self.rename = Some((id, e));
         }
     }
 
@@ -549,13 +556,21 @@ impl Shell {
         match ev {
             TermEvent::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             TermEvent::Paste(s) => {
+                let one_line = s.trim_end_matches(['\r', '\n']).replace("\r\n", " ").replace(['\r', '\n'], " ");
                 if let Some(f) = self.form.as_mut() {
-                    let t = s.replace(['\r', '\n'], " ");
                     match f.field {
-                        0 => f.name.push_str(&t),
-                        1 => f.folder.push_str(&t),
-                        _ => f.task.push_str(&t),
+                        0 => f.name.insert_str(&one_line),
+                        1 => {
+                            f.folder.insert_str(&one_line);
+                            f.folder_edited = true;
+                        }
+                        _ => f.task.insert_str(&s),
                     }
+                    if f.field == 0 && !f.folder_edited {
+                        f.folder.set_text(&self.opts.base_dir.join(slug(&f.name.text())).display().to_string());
+                    }
+                } else if let Some((_, e)) = self.rename.as_mut() {
+                    e.insert_str(&one_line);
                 } else if let Screen::Agent(k) = self.screen.clone() {
                     self.view(&k).on_term(TermEvent::Paste(s));
                 }
@@ -605,17 +620,15 @@ impl Shell {
         }
         if let Some((id, text)) = self.rename.as_mut() {
             match k.code {
-                KeyCode::Enter if !text.trim().is_empty() => {
-                    let (id, name) = (id.clone(), text.trim().to_string());
+                KeyCode::Enter if !text.text().trim().is_empty() => {
+                    let (id, name) = (id.clone(), text.text().trim().to_string());
                     self.rename = None;
                     self.do_rename(id, name);
                 }
                 KeyCode::Esc => self.rename = None,
-                KeyCode::Backspace => {
-                    text.pop();
+                _ => {
+                    text.edit_key(k, false);
                 }
-                KeyCode::Char(c) if !ctrl => text.push(c),
-                _ => {}
             }
             return;
         }
@@ -722,17 +735,34 @@ impl Shell {
         if f.busy {
             return;
         }
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let field = f.field;
+        let ed = match field {
+            0 => &mut f.name,
+            1 => &mut f.folder,
+            _ => &mut f.task,
+        };
+        let before = ed.text();
+        if ed.edit_key(k, field == 2) {
+            if ed.text() != before {
+                match field {
+                    0 if !f.folder_edited => f.folder.set_text(&base.join(slug(&f.name.text())).display().to_string()),
+                    1 => f.folder_edited = true,
+                    _ => {}
+                }
+            }
+            return;
+        }
         match k.code {
             KeyCode::Esc => self.form = None,
             KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 3,
             KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 2) % 3,
             KeyCode::Enter if f.field < 2 => f.field += 1,
             KeyCode::Enter => {
-                let folder = PathBuf::from(f.folder.trim());
+                let folder_text = f.folder.text();
+                let folder = PathBuf::from(folder_text.trim());
                 let folder = if folder.is_absolute() { folder } else { base.join(folder) };
-                let (name, task) = (f.name.trim().to_string(), f.task.trim().to_string());
-                if name.is_empty() || task.is_empty() || f.folder.trim().is_empty() {
+                let (name, task) = (f.name.text().trim().to_string(), f.task.text().trim().to_string());
+                if name.is_empty() || task.is_empty() || folder_text.trim().is_empty() {
                     f.error = Some("name, folder and first task are all needed".into());
                     return;
                 }
@@ -743,44 +773,6 @@ impl Shell {
                     let r = engine.create_project(&name, folder, &task).await;
                     let _ = tx.send(UiMsg::Created(r));
                 });
-            }
-            KeyCode::Backspace => {
-                match f.field {
-                    0 => {
-                        f.name.pop();
-                    }
-                    1 => {
-                        f.folder.pop();
-                        f.folder_edited = true;
-                    }
-                    _ => {
-                        f.task.pop();
-                    }
-                }
-                if f.field == 0 && !f.folder_edited {
-                    f.folder = base.join(slug(&f.name)).display().to_string();
-                }
-            }
-            KeyCode::Char('u') if ctrl => match f.field {
-                0 => f.name.clear(),
-                1 => {
-                    f.folder.clear();
-                    f.folder_edited = true;
-                }
-                _ => f.task.clear(),
-            },
-            KeyCode::Char(c) if !ctrl => {
-                match f.field {
-                    0 => f.name.push(c),
-                    1 => {
-                        f.folder.push(c);
-                        f.folder_edited = true;
-                    }
-                    _ => f.task.push(c),
-                }
-                if f.field == 0 && !f.folder_edited {
-                    f.folder = base.join(slug(&f.name)).display().to_string();
-                }
             }
             _ => {}
         }
@@ -807,7 +799,9 @@ impl Shell {
             let block = Block::default().borders(Borders::ALL).border_type(BorderType::Double).border_style(Style::default().fg(ACCENT)).title(" Rename project ");
             let inner = block.inner(r);
             f.render_widget(block, r);
-            f.render_widget(Paragraph::new(vec![Line::raw(format!("{text}▏")), Line::styled("Enter rename · Esc cancel", Style::default().fg(DIM))]), inner);
+            let (shown, cx) = text.view_line(inner.width.saturating_sub(1) as usize);
+            f.render_widget(Paragraph::new(vec![Line::raw(shown), Line::styled("Enter rename · Esc cancel", Style::default().fg(DIM))]), inner);
+            f.set_cursor_position((inner.x + cx as u16, inner.y));
         }
         if let Some(id) = &self.confirm_delete {
             let name = self.project_name(id);
@@ -1087,31 +1081,56 @@ impl Shell {
 
     fn draw_form(&self, f: &mut Frame, area: Rect) {
         let Some(form) = &self.form else { return };
-        let r = Self::centered(area, (area.width * 4 / 5).max(60), 16);
-        f.render_widget(Clear, r);
-        let block = Block::default().borders(Borders::ALL).border_type(BorderType::Double).border_style(Style::default().fg(ACCENT)).title(" New project ");
-        let inner = block.inner(r);
-        f.render_widget(block, r);
-        let field = |i: usize, label: &str, val: &str| -> Line<'static> {
-            let active = form.field == i;
-            Line::from(vec![
-                Span::styled(format!("{label:<8}"), Style::default().fg(if active { ACCENT } else { DIM }).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{val}{}", if active { "▏" } else { "" }), if active { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() }),
-            ])
-        };
-        let mut lines = vec![field(0, "Name", &form.name), field(1, "Folder", &form.folder), Line::raw(""), Line::styled("First task for the primary agent:", Style::default().fg(if form.field == 2 { ACCENT } else { DIM }))];
-        lines.push(Line::raw(format!("{}{}", form.task, if form.field == 2 { "▏" } else { "" })));
+        let w = (area.width * 4 / 5).max(60).min(area.width);
+        let inner_w = w.saturating_sub(2) as usize;
+        let (task_lines, task_cur) = form.task.layout(inner_w.max(1));
         let mut tail = vec![];
         if let Some(e) = &form.error {
             tail.push(Line::styled(e.clone(), Style::default().fg(ERR)));
         }
         tail.push(Line::styled(
-            if form.busy { "creating…".to_string() } else { "Tab/↑↓ field · Enter next / create · Esc cancel · the folder is created if missing".to_string() },
+            if form.busy {
+                "creating…".to_string()
+            } else {
+                format!("Tab/↑↓ field · ←→ Home End move · Enter next / create · {} newline in the task · Esc cancel · the folder is created if missing", crate::app::NEWLINE_KEYS)
+            },
             Style::default().fg(DIM),
         ));
-        let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(3), Constraint::Length(tail.len() as u16)]).split(inner);
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[0]);
-        f.render_widget(Paragraph::new(tail), rows[1]);
+        let tail_h = tail.iter().map(|l| l.width().div_ceil(inner_w.max(1)).max(1)).sum::<usize>() as u16;
+        let task_h = (task_lines.len().clamp(3, 12) as u16).min(area.height.saturating_sub(6 + tail_h).max(1));
+        let r = Self::centered(area, w, 6 + task_h + tail_h);
+        f.render_widget(Clear, r);
+        let block = Block::default().borders(Borders::ALL).border_type(BorderType::Double).border_style(Style::default().fg(ACCENT)).title(" New project ");
+        let inner = block.inner(r);
+        f.render_widget(block, r);
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(tail_h)])
+            .split(inner);
+        const LABEL: u16 = 8;
+        for (i, label, ed) in [(0, "Name", &form.name), (1, "Folder", &form.folder)] {
+            let active = form.field == i;
+            let (text, cx) = ed.view_line(inner_w.saturating_sub(LABEL as usize + 1));
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(format!("{label:<8}"), Style::default().fg(if active { ACCENT } else { DIM }).add_modifier(Modifier::BOLD)),
+                    Span::styled(text, if active { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() }),
+                ])),
+                rows[i],
+            );
+            if active && !form.busy {
+                f.set_cursor_position((rows[i].x + LABEL + cx as u16, rows[i].y));
+            }
+        }
+        f.render_widget(Paragraph::new(Line::styled("First task for the primary agent:", Style::default().fg(if form.field == 2 { ACCENT } else { DIM }))), rows[3]);
+        let h = rows[4].height as usize;
+        let top = task_cur.0.saturating_sub(h.saturating_sub(1));
+        let visible: Vec<Line> = task_lines.iter().skip(top).take(h).map(|l| Line::raw(l.clone())).collect();
+        f.render_widget(Paragraph::new(visible), rows[4]);
+        if form.field == 2 && !form.busy {
+            f.set_cursor_position((rows[4].x + task_cur.1 as u16, rows[4].y + (task_cur.0 - top) as u16));
+        }
+        f.render_widget(Paragraph::new(tail).wrap(Wrap { trim: false }), rows[5]);
     }
 
     fn draw_quit_confirm(&self, f: &mut Frame, area: Rect) {
@@ -1265,12 +1284,24 @@ mod tests {
 
         // New project form: the folder follows the name.
         sh.on_term(key(KeyCode::Char('n')));
-        typ(&mut sh, "Demo Report");
+        typ(&mut sh, "Demo Rport");
+        // Edit in the middle: the cursor moves, the folder follows.
+        for _ in 0..4 {
+            sh.on_term(key(KeyCode::Left));
+        }
+        typ(&mut sh, "e");
         let sc = screen(&mut sh);
-        assert!(sc.contains("New project") && sc.contains("demo-report"), "{sc}");
+        assert!(sc.contains("New project") && sc.contains("Demo Report") && sc.contains("demo-report"), "{sc}");
         sh.on_term(key(KeyCode::Enter));
         sh.on_term(key(KeyCode::Enter));
-        typ(&mut sh, "hello there");
+        typ(&mut sh, "hello");
+        sh.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)));
+        typ(&mut sh, "there");
+        sh.on_term(key(KeyCode::Up));
+        sh.on_term(key(KeyCode::Home));
+        typ(&mut sh, "> ");
+        let sc = screen(&mut sh);
+        assert!(sc.contains("> hello") && sc.contains("there"), "{sc}");
         sh.on_term(key(KeyCode::Enter));
         pump(&mut sh, &mut ev, &mut ui, "created", |s| matches!(s.screen, Screen::Agent(_)) && !s.snapshot.projects.is_empty()).await;
         assert!(dir.join("projects").join("demo-report").is_dir());
@@ -1284,7 +1315,7 @@ mod tests {
         // Pool and projects screens.
         sh.on_term(key(KeyCode::F(6)));
         let sc = screen(&mut sh);
-        assert!(sc.contains("primary") && sc.contains("hello there"), "{sc}");
+        assert!(sc.contains("primary") && sc.contains("> hello"), "{sc}");
         sh.on_term(key(KeyCode::Esc));
         let sc = screen(&mut sh);
         assert!(sc.contains("Demo Report") && sc.contains("demo-report"), "{sc}");

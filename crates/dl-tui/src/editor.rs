@@ -1,5 +1,6 @@
 //! Multi-line input editor with soft wrapping and history.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Default)]
@@ -194,6 +195,64 @@ impl Editor {
         }
     }
 
+    /// Editing keys shared by input fields: cursor movement, deletion, typing and (when
+    /// `multiline`) newlines. Returns false for keys it does not handle (Enter, Tab, Esc, ...);
+    /// Up/Down are handled only inside a multi-line text, not on its first/last row.
+    pub fn edit_key(&mut self, k: KeyEvent, multiline: bool) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        match k.code {
+            KeyCode::Enter if multiline && (shift || alt) => self.newline(),
+            KeyCode::Enter if multiline && self.char_before_cursor() == Some('\\') => {
+                self.backspace();
+                self.newline();
+            }
+            KeyCode::Char('j') if ctrl && multiline => self.newline(),
+            KeyCode::Char('u') if ctrl => self.kill_to_start(),
+            KeyCode::Char('w') if ctrl => self.delete_word_back(),
+            KeyCode::Char('a') if ctrl => self.home(),
+            KeyCode::Char('e') if ctrl => self.end(),
+            KeyCode::Backspace if ctrl || alt => self.delete_word_back(),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left if ctrl || alt => self.word_left(),
+            KeyCode::Right if ctrl || alt => self.word_right(),
+            KeyCode::Left => self.left(),
+            KeyCode::Right => self.right(),
+            KeyCode::Home => self.home(),
+            KeyCode::End => self.end(),
+            KeyCode::Up if multiline && !self.on_first_row() => self.up(),
+            KeyCode::Down if multiline && !self.on_last_row() => self.down(),
+            KeyCode::Char(c) if !ctrl || (alt && !c.is_ascii_alphabetic()) => self.insert_char(c),
+            _ => return false,
+        }
+        true
+    }
+
+    /// A one-line field `width` columns wide, scrolled so the cursor stays visible. Returns
+    /// the visible text and the cursor's column in it.
+    pub fn view_line(&self, width: usize) -> (String, usize) {
+        let width = width.max(2);
+        let line = &self.lines[self.row];
+        let w = |cs: &[char]| cs.iter().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+        let mut start = 0;
+        while start < self.col && w(&line[start..self.col]) >= width {
+            start += 1;
+        }
+        let mut out = String::new();
+        let mut used = 0;
+        for c in &line[start..] {
+            let cw = c.width().unwrap_or(0);
+            if used + cw > width {
+                break;
+            }
+            out.push(*c);
+            used += cw;
+        }
+        (out, w(&line[start..self.col]))
+    }
+
     /// Soft-wrap to `width` columns. Returns visual lines and the cursor's (row, col).
     pub fn layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
         let width = width.max(2);
@@ -243,6 +302,29 @@ mod tests {
         let (lines, cur) = e.layout(4);
         assert_eq!(lines, vec!["hell", "owor", "l"]);
         assert_eq!(cur, (1, 1));
+    }
+
+    #[test]
+    fn edit_keys_and_one_line_view() {
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut e = Editor::new();
+        e.insert_str("abcdef");
+        for _ in 0..3 {
+            assert!(e.edit_key(key(KeyCode::Left), false));
+        }
+        assert!(e.edit_key(key(KeyCode::Char('X')), false));
+        assert_eq!(e.text(), "abcXdef");
+        assert!(!e.edit_key(key(KeyCode::Enter), false));
+        assert!(e.edit_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), true));
+        assert_eq!(e.text(), "abcX\ndef");
+        // Up leaves the field from the first row only.
+        assert!(e.edit_key(key(KeyCode::Up), true));
+        assert!(!e.edit_key(key(KeyCode::Up), true));
+        let mut e = Editor::new();
+        e.insert_str("0123456789");
+        assert_eq!(e.view_line(4), ("789".to_string(), 3));
+        e.home();
+        assert_eq!(e.view_line(4), ("0123".to_string(), 0));
     }
 
     #[test]
