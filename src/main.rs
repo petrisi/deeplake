@@ -41,9 +41,12 @@ struct Cli {
     /// Resume a session by id (prefix is enough; see `deeplake sessions`).
     #[arg(long, short = 'r', value_name = "ID")]
     resume: Option<String>,
-    /// Optional agent name stored in the session metadata.
+    /// Optional agent name stored in the session metadata (single-session mode).
     #[arg(long)]
     name: Option<String>,
+    /// One session in the current folder, without projects (implied by --continue and --resume).
+    #[arg(long)]
+    single: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -129,6 +132,82 @@ impl Settings {
 
 /// Subagents that may run at once: the slots of the subagent model's endpoint. The parent waits
 /// inside its `agent` call meanwhile, and the endpoint's limit caps everyone together anyway.
+/// Settings shared by single-session agents and project agents.
+fn base_core_config(cfg: &config::Config, model: &str, effort: Option<String>, cwd: std::path::PathBuf, sessions_dir: Option<std::path::PathBuf>) -> CoreConfig {
+    let shell = match cfg.shell.as_deref() {
+        Some("pwsh") | Some("powershell") => ShellKind::Pwsh,
+        Some("bash") => ShellKind::Bash,
+        _ => ShellKind::platform_default(),
+    };
+    let library = dl_skills::Library::load(dl_skills::builtin::BUILTIN, &config::skill_roots(cfg, &cwd));
+    let mut metadata = std::collections::BTreeMap::new();
+    metadata.insert("deeplake_version".into(), serde_json::json!(env!("DEEPLAKE_VERSION")));
+    CoreConfig {
+        model: model.to_string(),
+        shell,
+        cwd,
+        sessions_dir,
+        resume: None,
+        effort,
+        compact_at: cfg.compact_at.unwrap_or(160_000),
+        keep_recent_tokens: cfg.keep_recent_tokens.unwrap_or(20_000),
+        cache_ttl_secs: cfg.cache_ttl_secs.unwrap_or(1200),
+        parallel_tools: cfg.parallel_tools.unwrap_or(true),
+        tool_concurrency: cfg.tool_concurrency.unwrap_or(3),
+        skills: Some(Arc::new(library)),
+        skill_hint_min_score: if cfg.skill_hints.unwrap_or(true) { Some(cfg.skill_hint_min_score.unwrap_or(skillcmd::DEFAULT_HINT_SCORE)) } else { None },
+        embeddings: embedcfg::config(cfg),
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
+        mcp_pool: None,
+        safety: Some(dl_core::safety::SafetyConfig {
+            mode: dl_core::safety::Mode::parse(cfg.safety.as_deref().unwrap_or("standard")),
+            allow: cfg.safety_allow.clone().unwrap_or_default(),
+            confirm: cfg.safety_confirm.clone().unwrap_or_default(),
+        }),
+        approvals: None,
+        pool: None,
+        memory: None,
+        metadata,
+    }
+}
+
+fn memory_config(cfg: &config::Config, mock: bool) -> dl_core::MemoryConfig {
+    let paths = historycmd::paths(cfg);
+    dl_core::MemoryConfig {
+        sync: historycmd::sync_enabled(cfg, &paths),
+        paths,
+        digests: cfg.digests.unwrap_or(true) && !mock,
+        idle_minutes: cfg.digest_idle_minutes.unwrap_or(10),
+        catch_up: cfg.digest_catch_up.unwrap_or(3),
+        hint_min_score: if cfg.history_hints.unwrap_or(true) { Some(cfg.history_hint_min_score.unwrap_or(dl_core::HISTORY_HINT_BM25)) } else { None },
+    }
+}
+
+/// Core settings for a project agent: the primary keeps memory (digests); workers don't.
+fn project_factory(cfg: Arc<config::Config>, model: String, effort: Option<String>, mock: bool, sessions_dir: Option<std::path::PathBuf>) -> dl_engine::ConfigFactory {
+    Arc::new(move |spec: &dl_engine::AgentSpec| {
+        let reg = models::registry();
+        let m = match spec.role {
+            dl_engine::Role::Primary => model.clone(),
+            dl_engine::Role::Worker => reg.role("worker").map(String::from).unwrap_or_else(|| model.clone()),
+        };
+        let mut c = base_core_config(&cfg, &m, effort.clone(), spec.root.clone(), sessions_dir.clone());
+        if spec.role == dl_engine::Role::Primary && sessions_dir.is_some() {
+            let mut mc = memory_config(&cfg, mock);
+            if !spec.first_primary {
+                // One catch-up and knowledge sync per process.
+                mc.catch_up = 0;
+                mc.sync = false;
+            }
+            c.memory = Some(mc);
+        }
+        c
+    })
+}
+
 fn subagent_parallel(cfg: &config::Config, sub: &str) -> usize {
     let ep = models::lookup(sub).map(|i| i.endpoint.clone()).unwrap_or_else(|| "deepseek".into());
     config::endpoints(cfg).get(&ep).and_then(|e| e.slots).unwrap_or(1)
@@ -266,24 +345,29 @@ async fn real_main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        None if !(cli.single || cli.resume.is_some() || cli.r#continue) => {
+            let provider: Arc<dyn Provider> = if cli.mock { Arc::new(MockProvider::default()) } else { Arc::new(s.provider()?) };
+            let name = provider.name().to_string();
+            let sessions_dir = if cli.no_save { None } else { s.cfg.sessions_dir.clone().or_else(dl_core::default_sessions_dir) };
+            let store_dir = dl_engine::store::Store::default_dir().ok_or_else(|| anyhow::anyhow!("no data folder"))?;
+            let store = dl_engine::store::Store::new(store_dir);
+            let base_dir = store.load_workspace().last_base.unwrap_or(std::env::current_dir()?);
+            let paths = sessions_dir.clone().map(|d| {
+                let p = historycmd::paths(&s.cfg);
+                let sync = historycmd::sync_enabled(&s.cfg, &p);
+                dl_tui::MemPaths { sessions: d, knowledge: p.knowledge, sync }
+            });
+            let cfg = Arc::new(s.cfg);
+            let factory = project_factory(cfg, model.clone(), effort, cli.mock, sessions_dir);
+            let (engine, events) = dl_engine::start(provider, factory, store);
+            dl_tui::run_projects(engine, events, dl_tui::shell::ShellOpts { model, provider: name, base_dir, paths }).await
+        }
         None => {
             // Each endpoint caps its own in-flight requests (its slots), shared by the agent and its subagents.
             let provider: Arc<dyn Provider> = if cli.mock { Arc::new(MockProvider::default()) } else { Arc::new(s.provider()?) };
-            let mut metadata = std::collections::BTreeMap::new();
-            metadata.insert("deeplake_version".into(), serde_json::json!(env!("DEEPLAKE_VERSION")));
-            if let Some(n) = cli.name {
-                metadata.insert("agent_name".into(), serde_json::json!(n));
-            }
-            let shell = match s.cfg.shell.as_deref() {
-                Some("pwsh") | Some("powershell") => ShellKind::Pwsh,
-                Some("bash") => ShellKind::Bash,
-                _ => ShellKind::platform_default(),
-            };
             let sessions_dir = if cli.no_save { None } else { s.cfg.sessions_dir.clone().or_else(dl_core::default_sessions_dir) };
             let cwd = std::env::current_dir()?;
             let (approvals, approvals_rx) = dl_core::safety::Approvals::new();
-            let library = dl_skills::Library::load(dl_skills::builtin::BUILTIN, &config::skill_roots(&s.cfg, &cwd));
-            let library_errors: Vec<String> = library.errors.iter().map(|(p, e)| format!("{}: {e}", p.display())).collect();
             let resume = match (&cli.resume, cli.r#continue, &sessions_dir) {
                 (Some(id), _, Some(dir)) => Some(dl_core::sessions::find(dir, id).map_err(|e| anyhow::anyhow!(e))?.path),
                 (None, true, Some(dir)) => Some(
@@ -294,55 +378,23 @@ async fn real_main() -> anyhow::Result<()> {
                 (Some(_), _, None) | (None, true, None) => anyhow::bail!("sessions are not saved (--no-save)"),
                 _ => None,
             };
-            let cfg = CoreConfig {
-                model: model.clone(),
-                shell,
-                cwd,
-                sessions_dir,
-                resume,
-                effort,
-                compact_at: s.cfg.compact_at.unwrap_or(160_000),
-                keep_recent_tokens: s.cfg.keep_recent_tokens.unwrap_or(20_000),
-                cache_ttl_secs: s.cfg.cache_ttl_secs.unwrap_or(1200),
-                parallel_tools: s.cfg.parallel_tools.unwrap_or(true),
-                tool_concurrency: s.cfg.tool_concurrency.unwrap_or(3),
-                skills: Some(Arc::new(library)),
-                skill_hint_min_score: if s.cfg.skill_hints.unwrap_or(true) { Some(s.cfg.skill_hint_min_score.unwrap_or(skillcmd::DEFAULT_HINT_SCORE)) } else { None },
-                embeddings: embedcfg::config(&s.cfg),
-                subagent: s.cfg.subagents.unwrap_or(true).then(|| {
-                    let sub = reg.role("subagent").unwrap_or(&model).to_string();
-                    dl_core::subagent::SubagentConfig { max_parallel: subagent_parallel(&s.cfg, &sub), model: sub, max_steps: s.cfg.subagent_max_steps.unwrap_or(40) }
-                }),
-                max_steps: None,
-                role_prompt: None,
-                shared_embedder: None,
-                mcp_pool: None,
-                safety: Some(dl_core::safety::SafetyConfig {
-                    mode: dl_core::safety::Mode::parse(s.cfg.safety.as_deref().unwrap_or("standard")),
-                    allow: s.cfg.safety_allow.clone().unwrap_or_default(),
-                    confirm: s.cfg.safety_confirm.clone().unwrap_or_default(),
-                }),
-                approvals: Some(approvals.clone()),
-                pool: None,
-                memory: if cli.no_save {
-                    None
-                } else {
-                    let paths = historycmd::paths(&s.cfg);
-                    Some(dl_core::MemoryConfig {
-                        sync: historycmd::sync_enabled(&s.cfg, &paths),
-                        paths,
-                        digests: s.cfg.digests.unwrap_or(true) && !cli.mock,
-                        idle_minutes: s.cfg.digest_idle_minutes.unwrap_or(10),
-                        catch_up: s.cfg.digest_catch_up.unwrap_or(3),
-                        hint_min_score: if s.cfg.history_hints.unwrap_or(true) { Some(s.cfg.history_hint_min_score.unwrap_or(dl_core::HISTORY_HINT_BM25)) } else { None },
-                    })
-                },
-                metadata,
-            };
-            let name = provider.name().to_string();
-            for e in library_errors {
-                eprintln!("skill library: {e}");
+            let mut cfg = base_core_config(&s.cfg, &model, effort, cwd, sessions_dir);
+            if let Some(l) = &cfg.skills {
+                for (p, e) in &l.errors {
+                    eprintln!("skill library: {}: {e}", p.display());
+                }
             }
+            cfg.resume = resume;
+            if let Some(n) = cli.name {
+                cfg.metadata.insert("agent_name".into(), serde_json::json!(n));
+            }
+            cfg.subagent = s.cfg.subagents.unwrap_or(true).then(|| {
+                let sub = reg.role("subagent").unwrap_or(&model).to_string();
+                dl_core::subagent::SubagentConfig { max_parallel: subagent_parallel(&s.cfg, &sub), model: sub, max_steps: s.cfg.subagent_max_steps.unwrap_or(40) }
+            });
+            cfg.approvals = Some(approvals.clone());
+            cfg.memory = (!cli.no_save).then(|| memory_config(&s.cfg, cli.mock));
+            let name = provider.name().to_string();
             let picker_paths = cfg.sessions_dir.clone().map(|d| {
                 let p = historycmd::paths(&s.cfg);
                 let sync = historycmd::sync_enabled(&s.cfg, &p);

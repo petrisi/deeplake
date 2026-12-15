@@ -15,14 +15,14 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const ACCENT: Color = Color::Rgb(97, 175, 239);
-const DIM: Color = Color::Rgb(120, 124, 134);
+pub(crate) const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub(crate) const ACCENT: Color = Color::Rgb(97, 175, 239);
+pub(crate) const DIM: Color = Color::Rgb(120, 124, 134);
 const REASON: Color = Color::Rgb(150, 140, 180);
 const CODE: Color = Color::Rgb(229, 192, 123);
-const OK: Color = Color::Rgb(152, 195, 121);
-const ERR: Color = Color::Rgb(224, 108, 117);
-const WARN: Color = Color::Rgb(209, 154, 102);
+pub(crate) const OK: Color = Color::Rgb(152, 195, 121);
+pub(crate) const ERR: Color = Color::Rgb(224, 108, 117);
+pub(crate) const WARN: Color = Color::Rgb(209, 154, 102);
 
 enum Item {
     User { text: String, queued: bool, images: Vec<String> },
@@ -81,8 +81,17 @@ struct Rects {
     input: Rect,
 }
 
+/// Where the view's commands go: a core directly, or an agent through the engine.
+pub enum Sink {
+    Core(UnboundedSender<Command>),
+    Agent(dl_engine::EngineHandle, dl_engine::AgentKey),
+}
+
+/// Slash commands the project shell handles instead of the session view.
+pub const SHELL_COMMANDS: &[&str] = &["projects", "pool", "pause", "resume", "project", "agent", "quit", "exit", "q"];
+
 pub struct App {
-    cmd: UnboundedSender<Command>,
+    cmd: Sink,
     items: Vec<Item>,
     tools: HashMap<String, ToolView>,
     tool_order: Vec<String>,
@@ -148,6 +157,8 @@ pub struct App {
     approval_shown: Option<Instant>,
     /// Typing a note for "deny with note".
     approval_note: Option<String>,
+    /// A shell-level slash command typed here (project mode), for the shell to run.
+    pub shell_cmd: Option<String>,
 }
 
 /// Keys that insert a newline, as advertised. Windows reports Shift with Enter through the console
@@ -156,6 +167,19 @@ pub const NEWLINE_KEYS: &str = if cfg!(windows) { "Shift+Enter, Ctrl+J or \\+Ent
 
 impl App {
     pub fn new(cmd: UnboundedSender<Command>, model: String, provider: String) -> Self {
+        Self::with_sink(Sink::Core(cmd), model, provider)
+    }
+
+    /// A session view of an engine agent.
+    pub fn for_agent(engine: dl_engine::EngineHandle, key: dl_engine::AgentKey, model: String, provider: String) -> Self {
+        let mut a = Self::with_sink(Sink::Agent(engine, key), model, provider);
+        a.items = vec![Item::Notice(format!(
+            "Enter sends to this agent · {NEWLINE_KEYS} newline · Esc cancels · F5 projects · F6 agents · F7/F8 previous/next              agent · F9 next waiting for you · F10 pause/resume · /help"
+        ))];
+        a
+    }
+
+    fn with_sink(cmd: Sink, model: String, provider: String) -> Self {
         Self {
             cmd,
             items: vec![Item::Notice(format!(
@@ -210,7 +234,24 @@ impl App {
             approvals: Default::default(),
             approval_shown: None,
             approval_note: None,
+            shell_cmd: None,
         }
+    }
+
+    pub fn usage_total(&self) -> &Usage {
+        &self.usage_total
+    }
+
+    pub fn context(&self) -> (u64, u64) {
+        (self.ctx_used, self.ctx_limit)
+    }
+
+    pub fn pending_approvals(&self) -> usize {
+        self.approvals.len()
+    }
+
+    fn in_project(&self) -> bool {
+        matches!(self.cmd, Sink::Agent(..))
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
@@ -255,7 +296,17 @@ impl App {
     }
 
     fn send(&self, c: Command) {
-        let _ = self.cmd.send(c);
+        match &self.cmd {
+            Sink::Core(tx) => {
+                let _ = tx.send(c);
+            }
+            // The owner's own messages go through the engine, which tells the other agents.
+            Sink::Agent(e, k) => match c {
+                Command::Submit(t) => e.owner_input(k, t, vec![]),
+                Command::SubmitWithImages(t, i) => e.owner_input(k, t, i),
+                c => e.command(k, c),
+            },
+        }
     }
 
     // ---------------------------------------------------------------- core events
@@ -937,6 +988,15 @@ impl App {
 
     fn slash(&mut self, cmd: &str) {
         let mut parts = cmd.split_whitespace();
+        let head = cmd.split_whitespace().next().unwrap_or("");
+        if self.in_project() && SHELL_COMMANDS.contains(&head) {
+            self.shell_cmd = Some(cmd.to_string());
+            return;
+        }
+        if self.in_project() && head == "sessions" {
+            self.items.push(Item::Notice("/sessions is not available in project mode: each agent keeps its own session".into()));
+            return;
+        }
         match parts.next().unwrap_or("") {
             "quit" | "exit" | "q" => self.quit = true,
             "model" => match parts.next() {
@@ -1008,6 +1068,10 @@ impl App {
 
     pub fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
+        self.draw_in(f, area);
+    }
+
+    pub fn draw_in(&mut self, f: &mut Frame, area: Rect) {
         let input_w = area.width.saturating_sub(4) as usize;
         let (ed_lines, cursor) = self.editor.layout(input_w.max(1));
         let queue_h = if self.queue.is_empty() && self.attachments.is_empty() { 0 } else { 1 };

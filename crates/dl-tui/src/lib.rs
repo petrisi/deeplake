@@ -5,6 +5,7 @@ mod editor;
 mod markdown;
 mod paste;
 pub mod picker;
+pub mod shell;
 mod wrap;
 
 use crossterm::event::{
@@ -141,4 +142,62 @@ pub async fn run(
     let _ = tokio::time::timeout(Duration::from_secs(3), &mut core.task).await;
     drop(guard);
     Ok(app.resume_request.take())
+}
+
+/// Project mode: run the shell over an engine until everything has stopped.
+pub async fn run_projects(
+    engine: dl_engine::EngineHandle,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<dl_engine::EngineEvent>,
+    opts: shell::ShellOpts,
+) -> anyhow::Result<()> {
+    let guard = TermGuard::enter()?;
+    let kbd = guard.kbd;
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore(kbd);
+        prev(info);
+    }));
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    terminal.clear()?;
+    let picker = if std::env::var("DEEPLAKE_GRAPHICS").is_ok_and(|v| v == "off" || v == "halfblocks") {
+        ratatui_image::picker::Picker::halfblocks()
+    } else {
+        ratatui_image::picker::Picker::from_query_stdio().unwrap_or_else(|_| ratatui_image::picker::Picker::halfblocks())
+    };
+    let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut sh = shell::Shell::new(engine, opts, ui_tx);
+    sh.picker = Some(picker);
+    let mut term_events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(90));
+    loop {
+        terminal.draw(|f| sh.draw(f))?;
+        tokio::select! {
+            ev = term_events.next() => match ev {
+                #[cfg(windows)]
+                Some(Ok(ev)) => {
+                    for ev in paste::read_burst(ev, &mut term_events).await? {
+                        sh.on_term(ev);
+                    }
+                }
+                #[cfg(not(windows))]
+                Some(Ok(ev)) => sh.on_term(ev),
+                Some(Err(e)) => return Err(e.into()),
+                None => break,
+            },
+            ev = events.recv() => match ev {
+                Some(ev) => {
+                    sh.on_engine(ev);
+                    while let Ok(ev) = events.try_recv() { sh.on_engine(ev); }
+                }
+                None => break,
+            },
+            Some(m) = ui_rx.recv() => sh.on_ui(m),
+            _ = tick.tick() => sh.on_tick(),
+        }
+        if sh.done {
+            break;
+        }
+    }
+    drop(guard);
+    Ok(())
 }

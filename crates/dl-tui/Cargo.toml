@@ -14,6 +14,7 @@ dl-dirs = { version = "0.1.0", path = "../dl-dirs" }
 futures = "0.3.34"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
+dl-engine = { version = "0.1.0", path = "../dl-engine" }
 dl-core = { version = "0.1.0", path = "../dl-core" }
 dl-memory = { version = "0.1.0", path = "../dl-memory" }
 dl-provider = { version = "0.1.0", path = "../dl-provider" }

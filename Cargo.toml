@@ -22,6 +22,7 @@ dirs = "7.0.0"
 dl-dirs = { version = "0.1.0", path = "crates/dl-dirs" }
 futures = "0.3.34"
 dl-core = { version = "0.1.0", path = "crates/dl-core" }
+dl-engine = { version = "0.1.0", path = "crates/dl-engine" }
 dl-embed = { version = "0.1.0", path = "crates/dl-embed" }
 dl-mcp = { version = "0.1.0", path = "crates/dl-mcp" }
 dl-memory = { version = "0.1.0", path = "crates/dl-memory" }
