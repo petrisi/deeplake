@@ -20,8 +20,10 @@ pub fn definitions(role: Role) -> Vec<ToolDef> {
                           long-lived agent with a name (lowercase letters, digits, '-') and a complete, self-contained \
                           task; it reports back with `message`. Optional `folder` (relative to the project root, must \
                           exist, e.g. its git worktree): the agent works there. Optional `model`: `flash` (cheaper, for \
-                          research and routine work) or `pro` (default; design, hard problems, review). `dismiss`: stop \
-                          an agent whose work is done and reported."
+                          research and routine work) or `pro` (default; design, hard problems, review). Optional `effort`: how much the model \
+                          thinks before each step: `low` for well-specified, routine or mechanical work, `high` \
+                          (default) for normal work, `max` only for hard reasoning where mistakes are costly. \
+                          `dismiss`: stop an agent whose work is done and reported."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -30,7 +32,8 @@ pub fn definitions(role: Role) -> Vec<ToolDef> {
                     "name": {"type": "string", "description": "Agent name (spawn, dismiss)."},
                     "task": {"type": "string", "description": "Task for the new agent (spawn)."},
                     "folder": {"type": "string", "description": "Working folder for the new agent (spawn, optional)."},
-                    "model": {"type": "string", "enum": ["flash", "pro"], "description": "Model for the new agent (spawn, optional)."}
+                    "model": {"type": "string", "enum": ["flash", "pro"], "description": "Model for the new agent (spawn, optional)."},
+                    "effort": {"type": "string", "enum": ["low", "high", "max"], "description": "Reasoning effort for the new agent (spawn, optional)."}
                 },
                 "required": ["action"]
             }),
@@ -82,7 +85,7 @@ impl dl_core::pool::PoolPort for TeamPort {
                 ("team", "list") => engine.ask(|reply| Req::List { project: key.project.clone(), reply }).await,
                 ("team", "spawn") if role == Role::Primary => {
                     let opt = |k: &str| Some(s(k)).filter(|v| !v.is_empty());
-                    engine.ask(|reply| Req::Spawn { project: key.project.clone(), name: s("name"), task: s("task"), folder: opt("folder"), model: opt("model"), reply }).await
+                    engine.ask(|reply| Req::Spawn { project: key.project.clone(), name: s("name"), task: s("task"), folder: opt("folder"), model: opt("model"), effort: opt("effort"), reply }).await
                 }
                 ("team", "dismiss") if role == Role::Primary => {
                     engine.ask(|reply| Req::Dismiss { project: key.project.clone(), name: s("name"), reply }).await

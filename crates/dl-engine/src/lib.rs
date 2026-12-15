@@ -69,6 +69,7 @@ pub struct AgentView {
     pub dismissed: bool,
     pub folder: Option<PathBuf>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     /// Session log, once started.
     pub session: Option<PathBuf>,
     /// Pending wake-ups (primary): labels like "#2 timer 9 min".
@@ -91,6 +92,8 @@ pub struct AgentSpec {
     pub folder: PathBuf,
     /// Model chosen at spawn; None: the application's default for the role.
     pub model: Option<String>,
+    /// Reasoning effort chosen at spawn; None: the application's default.
+    pub effort: Option<String>,
 }
 
 /// Builds an agent's base `CoreConfig`; the engine adds pool, approvals, prompt and metadata.
@@ -98,7 +101,7 @@ pub type ConfigFactory = Arc<dyn Fn(&AgentSpec) -> CoreConfig + Send + Sync>;
 
 pub(crate) enum Req {
     CreateProject { name: String, root: PathBuf, task: String, reply: oneshot::Sender<Result<String, String>> },
-    Spawn { project: String, name: String, task: String, folder: Option<String>, model: Option<String>, reply: oneshot::Sender<Result<String, String>> },
+    Spawn { project: String, name: String, task: String, folder: Option<String>, model: Option<String>, effort: Option<String>, reply: oneshot::Sender<Result<String, String>> },
     Dismiss { project: String, name: String, reply: oneshot::Sender<Result<String, String>> },
     Message { from: AgentKey, to: Vec<String>, text: String, reply: oneshot::Sender<Result<String, String>> },
     List { project: String, reply: oneshot::Sender<Result<String, String>> },
@@ -295,8 +298,8 @@ impl Engine {
             Req::CreateProject { name, root, task, reply } => {
                 let _ = reply.send(self.create_project(name, root, task));
             }
-            Req::Spawn { project, name, task, folder, model, reply } => {
-                let _ = reply.send(self.spawn_worker(&project, name, task, folder, model));
+            Req::Spawn { project, name, task, folder, model, effort, reply } => {
+                let _ = reply.send(self.spawn_worker(&project, name, task, folder, model, effort));
             }
             Req::Dismiss { project, name, reply } => {
                 let _ = reply.send(self.dismiss(&project, &name));
@@ -400,6 +403,7 @@ impl Engine {
                             dismissed: a.dismissed,
                             folder: a.folder.clone(),
                             model: a.model.clone(),
+                            effort: a.effort.clone(),
                             session: a.session.clone(),
                             notify: p.subs.get(&a.name).map(|v| v.iter().map(|s| s.label()).collect()).unwrap_or_default(),
                         })
@@ -448,7 +452,7 @@ impl Engine {
             name,
             root: root.clone(),
             created: now(),
-            agents: vec![AgentRecord { name: PRIMARY.into(), role: Role::Primary, task: task.clone(), session: None, created: now(), dismissed: false, folder: None, model: None }],
+            agents: vec![AgentRecord { name: PRIMARY.into(), role: Role::Primary, task: task.clone(), session: None, created: now(), dismissed: false, folder: None, model: None, effort: None }],
         };
         self.store.save_project(&file).map_err(|e| e.to_string())?;
         if let Some(base) = root.parent() {
@@ -462,7 +466,7 @@ impl Engine {
         Ok(id)
     }
 
-    fn spawn_worker(&mut self, project: &str, name: String, task: String, folder: Option<String>, model: Option<String>) -> Result<String, String> {
+    fn spawn_worker(&mut self, project: &str, name: String, task: String, folder: Option<String>, model: Option<String>, effort: Option<String>) -> Result<String, String> {
         let p = self.projects.get_mut(project).ok_or("no such project")?;
         // A folder relative to the project root; it must exist (create the worktree first).
         let folder = match folder.map(|f| f.trim().to_string()).filter(|f| !f.is_empty()) {
@@ -480,6 +484,10 @@ impl Engine {
             None => None,
             Some(m) => Some(resolve_model(&m)?),
         };
+        let effort = match effort.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()) {
+            None => None,
+            Some(e) => Some(check_effort(&e, model.as_deref())?),
+        };
         if !store::valid_agent_name(&name) {
             return Err(format!("invalid name `{name}`: use 1-32 lowercase letters, digits and '-', starting with a letter"));
         }
@@ -489,8 +497,8 @@ impl Engine {
         if task.trim().is_empty() {
             return Err("`task` is required".into());
         }
-        let detail = [folder.as_ref().map(|f| format!("in {}", f.display())), model.as_ref().map(|m| format!("on {m}"))].into_iter().flatten().collect::<Vec<_>>().join(", ");
-        p.file.agents.push(AgentRecord { name: name.clone(), role: Role::Worker, task: task.clone(), session: None, created: now(), dismissed: false, folder, model });
+        let detail = [folder.as_ref().map(|f| format!("in {}", f.display())), model.as_ref().map(|m| format!("on {m}")), effort.as_ref().map(|e| format!("effort {e}"))].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        p.file.agents.push(AgentRecord { name: name.clone(), role: Role::Worker, task: task.clone(), session: None, created: now(), dismissed: false, folder, model, effort });
         self.store.save_project(&p.file).map_err(|e| e.to_string())?;
         self.start_core(project, &name, Role::Worker, None, Some(task));
         self.changed();
@@ -537,7 +545,7 @@ impl Engine {
             }
         }
         let n = (1..).map(|i| format!("s{i}")).find(|n| !p.file.agents.iter().any(|a| &a.name == n)).unwrap();
-        p.file.agents.push(AgentRecord { name: n.clone(), role: Role::Solo, task: String::new(), session: resume.clone(), created: now(), dismissed: false, folder: Some(folder), model: None });
+        p.file.agents.push(AgentRecord { name: n.clone(), role: Role::Solo, task: String::new(), session: resume.clone(), created: now(), dismissed: false, folder: Some(folder), model: None, effort: None });
         self.start_core(SESSIONS, &n, Role::Solo, resume, None);
         self.changed();
         Ok(n)
@@ -626,6 +634,9 @@ impl Engine {
             let mut extra = String::new();
             if let Some(m) = &a.model {
                 extra.push_str(&format!(", {m}"));
+            }
+            if let Some(e) = &a.effort {
+                extra.push_str(&format!(", effort {e}"));
             }
             if let Some(f) = &a.folder {
                 extra.push_str(&format!(", in {}", f.display()));
@@ -877,6 +888,7 @@ impl Engine {
             first_primary: role != Role::Worker && self.primaries_started == 0,
             folder: rec.and_then(|a| a.folder.clone()).filter(|f| f.is_dir()).unwrap_or_else(|| p.file.root.clone()),
             model: rec.and_then(|a| a.model.clone()),
+            effort: rec.and_then(|a| a.effort.clone()),
         };
         if role != Role::Worker {
             self.primaries_started += 1;
@@ -902,6 +914,9 @@ impl Engine {
         cfg.cwd = spec.folder.clone();
         if let Some(m) = &spec.model {
             cfg.model = m.clone();
+        }
+        if spec.effort.is_some() {
+            cfg.effort = spec.effort.clone();
         }
         cfg.resume = spec.resume.clone();
         let mut prompt = team::role_prompt(role, name, &spec.project_name, &spec.root);
@@ -1008,6 +1023,16 @@ fn resolve_model(m: &str) -> Result<String, String> {
         Some(_) => Ok(id.to_string()),
         None => Err(format!("unknown model `{m}`: use flash, pro or one of {}", reg.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "))),
     }
+}
+
+/// Effort for `team spawn`: a value the model (or, without one, any model) accepts.
+fn check_effort(e: &str, model: Option<&str>) -> Result<String, String> {
+    let reg = dl_provider::models::registry();
+    let ok = match model.and_then(|m| reg.lookup(m)) {
+        Some(info) => info.efforts.iter().any(|x| x == e),
+        None => reg.models.iter().any(|m| m.efforts.iter().any(|x| x == e)),
+    };
+    if ok { Ok(e.to_string()) } else { Err(format!("unknown effort `{e}`: use low, high or max")) }
 }
 
 fn note(n: &str) -> String {

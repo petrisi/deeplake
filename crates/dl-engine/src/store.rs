@@ -29,6 +29,9 @@ pub struct AgentRecord {
     /// Model when it is not the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Reasoning effort when it is not the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,7 +149,7 @@ mod tests {
             name: "My Report!".into(),
             root: d.join("r"),
             created: "2026-12-15T10:00:00Z".into(),
-            agents: vec![AgentRecord { name: "primary".into(), role: Role::Primary, task: "t".into(), session: None, created: "x".into(), dismissed: false, folder: None, model: None }],
+            agents: vec![AgentRecord { name: "primary".into(), role: Role::Primary, task: "t".into(), session: None, created: "x".into(), dismissed: false, folder: None, model: None, effort: None }],
         };
         assert!(p.id.starts_with("my-report-"), "{}", p.id);
         s.save_project(&p).unwrap();

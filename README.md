@@ -24,7 +24,8 @@ In the Sessions list: Enter opens or resumes, `n` starts a session, `c` closes a
 ## Projects and agents
 
 `deeplake` opens the projects screen. Each project has a folder and a primary agent; the primary
-can start more agents (`team` tool) and agents talk to each other (`message` tool). All projects
+can start more agents (`team` tool; per agent a model, `flash` or `pro`, and a reasoning effort,
+`low`, `high` or `max`) and agents talk to each other (`message` tool). All projects
 keep running in the background while another one is shown. State is saved; deeplake starts paused with every agent idle.
 
 | Key | Action |

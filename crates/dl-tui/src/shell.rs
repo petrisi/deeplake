@@ -1022,7 +1022,7 @@ impl Shell {
             .title(format!(" {} · {} ", p.name, p.root.display()));
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let mut lines = vec![Line::styled(format!("  {:<20} {:<8} {:<14} {:>8} {:>9} {:>6} {:>6}  {}", "agent", "role", "state", "cost", "tokens", "cached", "ctx", "task"), Style::default().fg(DIM))];
+        let mut lines = vec![Line::styled(format!("  {:<20} {:<12} {:<14} {:>8} {:>9} {:>6} {:>6}  {}", "agent", "role", "state", "cost", "tokens", "cached", "ctx", "task"), Style::default().fg(DIM))];
         for (i, k) in self.agents_of(project).iter().enumerate() {
             let a = p.agents.iter().find(|a| a.name == k.agent).unwrap();
             let sel = i == self.sel_agent;
@@ -1042,16 +1042,26 @@ impl Shell {
             let (cost, tok, cached) = self.agent_usage(k);
             let ctx = self.views.get(k).map(|v| v.context()).filter(|(_, l)| *l > 0).map(|(u, l)| format!("{}%", u * 100 / l)).unwrap_or_default();
             let role = match (a.role, a.model.as_deref()) {
-                (Role::Primary, _) => "primary",
-                (_, Some("deepseek-flash")) => "agent·fl",
-                (_, Some("deepseek-v4-pro")) => "agent·pro",
-                _ => "agent",
+                (Role::Primary, _) => "primary".to_string(),
+                (_, m) => {
+                    let m = match m {
+                        Some("deepseek-flash") => "·fl",
+                        Some("deepseek-v4-pro") => "·pro",
+                        _ => "",
+                    };
+                    let e = match a.effort.as_deref() {
+                        Some("low") => "·lo",
+                        Some("max") => "·max",
+                        _ => "",
+                    };
+                    format!("agent{m}{e}")
+                }
             };
             let unseen = if self.unseen.contains(k) { "●" } else { " " };
             lines.push(Line::from(vec![
                 Span::styled(if sel { "▶" } else { " " }, base.fg(ACCENT)),
                 Span::styled(unseen, base.fg(OK)),
-                Span::styled(format!("{:<20} {:<8} ", one_line(&a.name, 20), role), base),
+                Span::styled(format!("{:<20} {:<12} ", one_line(&a.name, 20), role), base),
                 Span::styled(format!("{:<14}", st), base.fg(color)),
                 Span::styled(format!(" {:>8} {:>9} {:>5}% {:>6}  ", fmt_cost(cost), fmt_tokens(tok), cached, ctx), base),
                 Span::styled(if a.notify.is_empty() { String::new() } else { format!("⏳ {} · ", a.notify.join(" · ")) }, base.fg(WARN)),
