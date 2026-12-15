@@ -1,0 +1,159 @@
+//! Engine scenarios on the mock model.
+
+use dl_core::log::UserSource;
+use dl_core::tools::ShellKind;
+use dl_core::{CoreConfig, Event};
+use dl_engine::store::Store;
+use dl_engine::{AgentKey, EngineEvent, EngineHandle, PRIMARY};
+use dl_provider::mock::MockProvider;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+fn factory(sessions: PathBuf) -> dl_engine::ConfigFactory {
+    Arc::new(move |_spec: &dl_engine::AgentSpec| CoreConfig {
+        model: "mock".into(),
+        shell: ShellKind::platform_default(),
+        cwd: std::env::temp_dir(),
+        sessions_dir: Some(sessions.clone()),
+        resume: None,
+        effort: None,
+        compact_at: 160_000,
+        keep_recent_tokens: 20_000,
+        cache_ttl_secs: 300,
+        parallel_tools: true,
+        tool_concurrency: 3,
+        skills: None,
+        skill_hint_min_score: None,
+        memory: None,
+        embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
+        mcp_pool: None,
+        safety: None,
+        approvals: None,
+        pool: None,
+        metadata: Default::default(),
+    })
+}
+
+fn start(dir: &Path) -> (EngineHandle, UnboundedReceiver<EngineEvent>) {
+    let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+    dl_engine::start(p, factory(dir.join("sessions")), Store::new(dir.join("ws")))
+}
+
+/// Wait for an event matching `f`; panics after 20 s.
+async fn wait_for(rx: &mut UnboundedReceiver<EngineEvent>, what: &str, mut f: impl FnMut(&EngineEvent) -> bool) -> EngineEvent {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), rx.recv()).await {
+            Ok(Some(e)) if f(&e) => return e,
+            Ok(Some(_)) => {}
+            _ => panic!("timed out waiting for {what}"),
+        }
+    }
+}
+
+fn tool_ok(e: &EngineEvent, agent: &str, needle: &str) -> bool {
+    matches!(e, EngineEvent::Core(k, Event::ToolFinished { output, is_error: false, .. }) if k.agent == agent && output.contains(needle))
+}
+
+#[tokio::test]
+async fn project_lifecycle() {
+    let dir = std::env::temp_dir().join(format!("dl-engine-{}", dl_core::log::new_id()));
+    let (eng, mut rx) = start(&dir);
+    assert!(matches!(wait_for(&mut rx, "initial snapshot", |e| matches!(e, EngineEvent::Changed(_))).await, EngineEvent::Changed(s) if s.projects.is_empty()));
+    eng.set_paused(false);
+    let task = r#"call-tool team {"action":"spawn","name":"w1","task":"call-tool message {\"to\":[\"primary\"],\"text\":\"done w1\"}"}"#;
+    let id = eng.create_project("Demo Project", dir.join("projects").join("demo"), task).await.unwrap();
+    assert!(dir.join("projects").join("demo").is_dir());
+
+    // The primary spawns w1; w1 reports to the primary, which wakes up with the message.
+    wait_for(&mut rx, "spawn", |e| tool_ok(e, PRIMARY, "spawned `w1`")).await;
+    wait_for(&mut rx, "w1 message", |e| tool_ok(e, "w1", "delivered to primary")).await;
+    wait_for(&mut rx, "primary gets the report", |e| {
+        matches!(e, EngineEvent::Core(k, Event::UserMessage { source: UserSource::Peer, text, .. }) if k.agent == PRIMARY && text.contains("done w1") && text.contains("from w1"))
+    })
+    .await;
+    wait_for(&mut rx, "primary idle", |e| matches!(e, EngineEvent::Core(k, Event::AssistantDone { .. }) if k.agent == PRIMARY)).await;
+
+    // The owner talks to w1: w1 runs a turn, the primary only gets a notice for its next turn.
+    let w1 = AgentKey::new(&id, "w1");
+    eng.owner_input(&w1, "use floats, not integers".into(), vec![]);
+    wait_for(&mut rx, "w1 replies", |e| matches!(e, EngineEvent::Core(k, Event::AssistantDone { .. }) if k.agent == "w1")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut primary_woke = false;
+    while let Ok(e) = rx.try_recv() {
+        primary_woke |= matches!(e, EngineEvent::Core(k, Event::UserMessage { .. }) if k.agent == PRIMARY);
+    }
+    assert!(!primary_woke, "the owner notice must not wake the primary");
+
+    // Next primary turn: the notice comes first, then the owner's message; list, then dismiss w1.
+    let primary = AgentKey::new(&id, PRIMARY);
+    eng.owner_input(&primary, r#"call-tool team {"action":"list"}"#.into(), vec![]);
+    let mut sources = vec![];
+    wait_for(&mut rx, "list", |e| {
+        if let EngineEvent::Core(k, Event::UserMessage { source, text, .. }) = e {
+            if k.agent == PRIMARY {
+                sources.push((source.clone(), text.clone()));
+            }
+        }
+        tool_ok(e, PRIMARY, "- w1 (agent")
+    })
+    .await;
+    assert_eq!(sources[0].0, UserSource::Notice);
+    assert!(sources[0].1.contains("The owner told w1: \"use floats, not integers\""), "{sources:?}");
+    eng.owner_input(&primary, r#"call-tool team {"action":"dismiss","name":"w1"}"#.into(), vec![]);
+    let (mut dismissed, mut exited) = (false, false);
+    wait_for(&mut rx, "dismiss and exit", |e| {
+        dismissed |= tool_ok(e, PRIMARY, "dismissed `w1`");
+        exited |= matches!(e, EngineEvent::Core(k, Event::Exited) if k.agent == "w1");
+        dismissed && exited
+    })
+    .await;
+
+    // Worker tools are limited; names are not reused.
+    eng.owner_input(&primary, r#"call-tool team {"action":"spawn","name":"w1","task":"x"}"#.into(), vec![]);
+    wait_for(&mut rx, "reuse refused", |e| matches!(e, EngineEvent::Core(k, Event::ToolFinished { is_error: true, output, .. }) if k.agent == PRIMARY && output.contains("not reused"))).await;
+
+    eng.shutdown();
+    wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
+
+    // Restart: the project comes back paused, with the primary resumed and w1 dismissed.
+    let (eng2, mut rx2) = start(&dir);
+    let snap = match wait_for(&mut rx2, "restored snapshot", |e| matches!(e, EngineEvent::Changed(_))).await {
+        EngineEvent::Changed(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(snap.projects.len(), 1);
+    let agents: Vec<(String, bool)> = snap.projects[0].agents.iter().map(|a| (a.name.clone(), a.dismissed)).collect();
+    assert_eq!(agents, vec![("primary".to_string(), false), ("w1".to_string(), true)]);
+    assert!(eng2.is_paused());
+    wait_for(&mut rx2, "primary history", |e| matches!(e, EngineEvent::Core(k, Event::History(h)) if k.agent == PRIMARY && !h.is_empty())).await;
+    eng2.shutdown();
+    wait_for(&mut rx2, "stopped again", |e| matches!(e, EngineEvent::Stopped)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pause_holds_new_steps() {
+    let dir = std::env::temp_dir().join(format!("dl-engine-{}", dl_core::log::new_id()));
+    let (eng, mut rx) = start(&dir);
+    // Paused at start: the primary's first request waits at the gate.
+    let id = eng.create_project("P", dir.join("p"), "hello").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut replied = false;
+    while let Ok(e) = rx.try_recv() {
+        replied |= matches!(e, EngineEvent::Core(_, Event::TextDelta(_)));
+    }
+    assert!(!replied, "no reply while paused");
+    assert_eq!(eng.requests().1, 1, "one request held");
+    assert_eq!(eng.busy(), vec![AgentKey::new(&id, PRIMARY)]);
+    eng.set_paused(false);
+    wait_for(&mut rx, "reply after resume", |e| matches!(e, EngineEvent::Core(_, Event::AssistantDone { .. }))).await;
+    eng.shutdown();
+    wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
