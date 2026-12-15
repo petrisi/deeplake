@@ -866,7 +866,7 @@ mod tests {
         sh.on_term(key(KeyCode::Enter));
         typ(&mut sh, "hello there");
         sh.on_term(key(KeyCode::Enter));
-        pump(&mut sh, &mut ev, &mut ui, "created", |s| matches!(s.screen, Screen::Agent(_))).await;
+        pump(&mut sh, &mut ev, &mut ui, "created", |s| matches!(s.screen, Screen::Agent(_)) && !s.snapshot.projects.is_empty()).await;
         assert!(dir.join("projects").join("demo-report").is_dir());
         let sc = screen(&mut sh);
         assert!(sc.contains("Demo Report › primary") && sc.contains("PAUSED"), "{sc}");
