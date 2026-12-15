@@ -4,7 +4,25 @@ A terminal agent harness for the DeepSeek API. Derived from
 [qwenlake](https://github.com/petrisi/qwenlake). Built-in tools: `shell`, `read`, `edit`, `write`,
 `skill`, `agent`.
 
-Status: early development. Multi-project agent pools are not implemented yet.
+Status: early development.
+
+## Projects and agents
+
+`deeplake` opens the projects screen. Each project has a folder and a primary agent; the primary
+can start more agents (`team` tool) and agents talk to each other (`message` tool). All projects
+keep running in the background while another one is shown. State is saved; deeplake starts paused.
+
+| Key | Action |
+|---|---|
+| n | new project (projects screen) |
+| Enter / Esc | open / back |
+| F5 / F6 | projects / agents of this project |
+| F7 / F8 | previous / next agent |
+| F9 | next agent waiting for an approval |
+| F10 | pause / resume all agents (running steps finish) |
+
+Approvals: `y` once, `a` always for this agent, `p` always for this project, `n` deny, `d` deny
+with a note. `deeplake --single` runs one session in the current folder without projects.
 
 ## Quick start
 
