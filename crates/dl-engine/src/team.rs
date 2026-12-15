@@ -85,7 +85,12 @@ impl dl_core::pool::PoolPort for TeamPort {
                 ("team", "spawn" | "dismiss") => Err("only the primary agent can spawn or dismiss agents".into()),
                 ("team", a) => Err(format!("unknown action `{a}`: use list{}", if role == Role::Primary { ", spawn or dismiss" } else { "" })),
                 ("message", _) => {
-                    let to: Vec<String> = args["to"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).collect()).unwrap_or_default();
+                    // An array of names; a single name or "a, b" is accepted too.
+                    let to: Vec<String> = match &args["to"] {
+                        serde_json::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).collect(),
+                        serde_json::Value::String(s) => s.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                        _ => vec![],
+                    };
                     let text = s("text");
                     if to.is_empty() || text.is_empty() {
                         return Err("`to` and `text` are required".into());

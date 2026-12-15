@@ -66,7 +66,7 @@ async fn project_lifecycle() {
     let (eng, mut rx) = start(&dir);
     assert!(matches!(wait_for(&mut rx, "initial snapshot", |e| matches!(e, EngineEvent::Changed(_))).await, EngineEvent::Changed(s) if s.projects.is_empty()));
     eng.set_paused(false);
-    let task = r#"call-tool team {"action":"spawn","name":"w1","task":"call-tool message {\"to\":[\"primary\"],\"text\":\"done w1\"}"}"#;
+    let task = r#"call-tool team {"action":"spawn","name":"w1","task":"call-tool message {\"to\":\"primary\",\"text\":\"done w1\"}"}"#;
     let id = eng.create_project("Demo Project", dir.join("projects").join("demo"), task).await.unwrap();
     assert!(dir.join("projects").join("demo").is_dir());
 
