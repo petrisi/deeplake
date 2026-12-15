@@ -153,3 +153,77 @@ async fn live_primary_fans_out_and_collects() {
     eng.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A code team with the team-coordination skill (DL_SKILL_DIR = the pack's skills folder).
+#[tokio::test]
+#[ignore]
+async fn live_code_team_with_worktrees() {
+    let Ok(skill_dir) = std::env::var("DL_SKILL_DIR") else { panic!("set DL_SKILL_DIR to deeplake-skills/skills") };
+    let model = std::env::var("DL_LIVE_MODEL").unwrap_or_else(|_| "deepseek-v4-pro".into());
+    let dir = std::env::temp_dir().join(format!("dl-live-team-{}", dl_core::log::new_id()));
+    let base = live_factory(&model, &dir.join("sessions"));
+    let lib = Arc::new(dl_skills::Library::load(dl_skills::builtin::BUILTIN, &[(dl_skills::Layer::Pack, std::path::PathBuf::from(skill_dir))]));
+    let factory: dl_engine::ConfigFactory = Arc::new(move |s: &dl_engine::AgentSpec| {
+        let mut c = base(s);
+        c.skills = Some(lib.clone());
+        c.effort = None;
+        c.max_steps = Some(60);
+        c
+    });
+    let (eng, mut rx) = dl_engine::start(provider(), factory, Store::new(dir.join("ws")));
+    eng.set_paused(false);
+    let root = dir.join("textkit");
+    let task = "Create a small Python package `textkit` in this folder with two modules, each written by its own agent \
+                working in parallel: `textkit/case.py` with `snake(s: str) -> str` (\"Hello World\" -> \"hello_world\") \
+                and `textkit/count.py` with `words(s: str) -> int`. Each module comes with pytest tests. Merge \
+                everything, run all tests, and leave the repository clean.";
+    eng.create_project("Textkit", root.clone(), task).await.unwrap();
+    let (mut skill, mut folders, mut dismissed) = (false, vec![], 0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(240), rx.recv()).await else { break };
+        match e {
+            EngineEvent::Core(k, Event::ToolStarted { name, arguments, .. }) if k.agent == PRIMARY => {
+                if name == "team" && arguments.contains("spawn") {
+                    let a: serde_json::Value = serde_json::from_str(&arguments).unwrap_or_default();
+                    eprintln!("[primary] spawn {} folder={} model={}", a["name"], a["folder"], a["model"]);
+                    folders.push(a["folder"].as_str().unwrap_or("").to_string());
+                }
+                if name == "skill" {
+                    eprintln!("[primary] skill {arguments}");
+                    skill |= arguments.contains("team-coordination");
+                }
+                if name == "notify" {
+                    eprintln!("[primary] notify {arguments}");
+                }
+            }
+            EngineEvent::Core(k, Event::ToolFinished { output, is_error, .. }) => {
+                if is_error {
+                    eprintln!("[{}] ERROR {}", k.agent, output.lines().next().unwrap_or(""));
+                }
+                dismissed += (k.agent == PRIMARY && output.starts_with("dismissed")) as usize;
+            }
+            EngineEvent::Core(k, Event::UserMessage { source: UserSource::Peer, text, .. }) if k.agent == PRIMARY => {
+                eprintln!("[primary] ← {}", text.lines().next().unwrap_or(""));
+            }
+            EngineEvent::Core(k, Event::AssistantDone { .. }) if k.agent == PRIMARY && dismissed >= 2 => break,
+            EngineEvent::Approval(k, r) => {
+                eprintln!("[{}] APPROVAL {} — {}", k.agent, r.command, r.reason);
+                let _ = r.respond.send(dl_core::safety::Decision::Once);
+            }
+            _ => {}
+        }
+    }
+    let git = |args: &[&str]| String::from_utf8_lossy(&std::process::Command::new("git").args(args).current_dir(&root).output().unwrap().stdout).to_string();
+    let worktrees = git(&["worktree", "list"]);
+    let branches = git(&["branch", "--list"]);
+    let local_email = git(&["config", "--local", "--get", "user.email"]);
+    eprintln!("worktrees:\n{worktrees}branches:\n{branches}local email: {local_email:?}");
+    eprintln!("files: {:?}", std::fs::read_dir(root.join("textkit")).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>()));
+    assert!(skill, "primary loaded team-coordination");
+    assert!(folders.iter().filter(|f| f.contains(".worktrees")).count() >= 2, "{folders:?}");
+    assert!(root.join("textkit").join("case.py").is_file() && root.join("textkit").join("count.py").is_file());
+    assert_eq!(worktrees.lines().count(), 1, "worktrees removed");
+    assert!(!local_email.contains("localhost"), "no invented identity");
+    eng.shutdown();
+}

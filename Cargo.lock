@@ -1077,6 +1077,7 @@ dependencies = [
  "dl-core",
  "dl-dirs",
  "dl-provider",
+ "dl-skills",
  "futures",
  "serde",
  "serde_json",
