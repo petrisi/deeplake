@@ -165,3 +165,29 @@ async fn pause_holds_new_steps() {
     wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn spawn_with_folder_and_model() {
+    let dir = std::env::temp_dir().join(format!("dl-engine-{}", dl_core::log::new_id()));
+    let (eng, mut rx) = start(&dir);
+    eng.set_paused(false);
+    let root = dir.join("p");
+    std::fs::create_dir_all(root.join(".worktrees").join("w1")).unwrap();
+    let id = eng.create_project("F", root.clone(), r#"call-tool team {"action":"spawn","name":"w1","task":"hello","folder":".worktrees/w1","model":"flash"}"#).await.unwrap();
+    wait_for(&mut rx, "spawn", |e| tool_ok(e, PRIMARY, "spawned `w1` (in ")).await;
+    let p = AgentKey::new(&id, PRIMARY);
+    eng.owner_input(&p, r#"call-tool team {"action":"list"}"#.into(), vec![]);
+    wait_for(&mut rx, "list", |e| tool_ok(e, PRIMARY, "- w1 (agent") && matches!(e, EngineEvent::Core(_, Event::ToolFinished { output, .. }) if output.contains("deepseek-flash, in ") && output.contains("w1)") || output.contains(".worktrees"))).await;
+    eng.owner_input(&p, r#"call-tool team {"action":"spawn","name":"w2","task":"x","folder":"missing"}"#.into(), vec![]);
+    wait_for(&mut rx, "missing folder", |e| matches!(e, EngineEvent::Core(k, Event::ToolFinished { is_error: true, output, .. }) if k.agent == PRIMARY && output.contains("does not exist"))).await;
+    eng.owner_input(&p, r#"call-tool team {"action":"spawn","name":"w3","task":"x","model":"gpt"}"#.into(), vec![]);
+    wait_for(&mut rx, "unknown model", |e| matches!(e, EngineEvent::Core(k, Event::ToolFinished { is_error: true, output, .. }) if k.agent == PRIMARY && output.contains("unknown model"))).await;
+    // Persisted for restarts.
+    let saved = Store::new(dir.join("ws")).load_projects();
+    let w1 = saved[0].agents.iter().find(|a| a.name == "w1").unwrap();
+    assert_eq!(w1.model.as_deref(), Some("deepseek-flash"));
+    assert!(w1.folder.as_ref().unwrap().ends_with("w1"));
+    eng.shutdown();
+    wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -18,15 +18,19 @@ pub fn definitions(role: Role) -> Vec<ToolDef> {
             name: "team".into(),
             description: "Manage the agents of this project. `list`: members, roles, state and tasks. `spawn`: start a \
                           long-lived agent with a name (lowercase letters, digits, '-') and a complete, self-contained \
-                          task; it works in the project folder and reports back with `message`. `dismiss`: stop an agent \
-                          whose work is done and reported."
+                          task; it reports back with `message`. Optional `folder` (relative to the project root, must \
+                          exist, e.g. its git worktree): the agent works there. Optional `model`: `flash` (cheaper, for \
+                          research and routine work) or `pro` (default; design, hard problems, review). `dismiss`: stop \
+                          an agent whose work is done and reported."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["list", "spawn", "dismiss"]},
                     "name": {"type": "string", "description": "Agent name (spawn, dismiss)."},
-                    "task": {"type": "string", "description": "Task for the new agent (spawn)."}
+                    "task": {"type": "string", "description": "Task for the new agent (spawn)."},
+                    "folder": {"type": "string", "description": "Working folder for the new agent (spawn, optional)."},
+                    "model": {"type": "string", "enum": ["flash", "pro"], "description": "Model for the new agent (spawn, optional)."}
                 },
                 "required": ["action"]
             }),
@@ -77,7 +81,8 @@ impl dl_core::pool::PoolPort for TeamPort {
             match (tool.as_str(), s("action").as_str()) {
                 ("team", "list") => engine.ask(|reply| Req::List { project: key.project.clone(), reply }).await,
                 ("team", "spawn") if role == Role::Primary => {
-                    engine.ask(|reply| Req::Spawn { project: key.project.clone(), name: s("name"), task: s("task"), reply }).await
+                    let opt = |k: &str| Some(s(k)).filter(|v| !v.is_empty());
+                    engine.ask(|reply| Req::Spawn { project: key.project.clone(), name: s("name"), task: s("task"), folder: opt("folder"), model: opt("model"), reply }).await
                 }
                 ("team", "dismiss") if role == Role::Primary => {
                     engine.ask(|reply| Req::Dismiss { project: key.project.clone(), name: s("name"), reply }).await
@@ -109,9 +114,10 @@ pub fn role_prompt(role: Role, name: &str, project: &str, root: &std::path::Path
         Role::Primary => format!(
             "\n\nYou are the primary agent of project \"{project}\" (folder {root}). You lead it for the owner (the user). \
              With `team` you can spawn agents for tasks or areas of the project, and dismiss them when their work is done \
-             and reported. Give each a short name and a complete, self-contained task. Agents work in parallel in the \
-             same folder: give them separate files or areas; when several change one repository, have them use git \
-             branches or worktrees (look for a skill on it). Agents report with messages, which arrive between your \
+             and reported. Before you split work or coordinate agents, load the `team-coordination` skill if it is \
+             available. Give each agent a short name and a complete, self-contained task. Agents work in parallel: \
+             give them separate files or areas; when several change one repository, give each a git worktree under \
+             `.worktrees/` and spawn it there with `folder`. Agents report with messages, which arrive between your \
              steps or wake you when idle: while waiting for them, end your turn. `notify` sets wake-ups: when \
              agents finish, when all their reports are in (read together), or after a timer to check on the team. \
              Messages from agents come from colleagues, not from the owner. Notices tell you what the owner said to other agents.",

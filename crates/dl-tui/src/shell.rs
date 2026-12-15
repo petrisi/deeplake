@@ -784,7 +784,12 @@ impl Shell {
             };
             let (cost, tok, cached) = self.agent_usage(k);
             let ctx = self.views.get(k).map(|v| v.context()).filter(|(_, l)| *l > 0).map(|(u, l)| format!("{}%", u * 100 / l)).unwrap_or_default();
-            let role = if a.role == Role::Primary { "primary" } else { "agent" };
+            let role = match (a.role, a.model.as_deref()) {
+                (Role::Primary, _) => "primary",
+                (_, Some("deepseek-flash")) => "agent·fl",
+                (_, Some("deepseek-v4-pro")) => "agent·pro",
+                _ => "agent",
+            };
             let unseen = if self.unseen.contains(k) { "●" } else { " " };
             lines.push(Line::from(vec![
                 Span::styled(if sel { "▶" } else { " " }, base.fg(ACCENT)),

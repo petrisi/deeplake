@@ -63,6 +63,8 @@ pub struct AgentView {
     pub role: Role,
     pub task: String,
     pub dismissed: bool,
+    pub folder: Option<PathBuf>,
+    pub model: Option<String>,
     /// Pending wake-ups (primary): labels like "#2 timer 9 min".
     pub notify: Vec<String>,
 }
@@ -78,6 +80,10 @@ pub struct AgentSpec {
     pub resume: Option<PathBuf>,
     /// The first primary of this process: it may run memory catch-up and knowledge sync.
     pub first_primary: bool,
+    /// Working folder (project root unless the primary gave another).
+    pub folder: PathBuf,
+    /// Model chosen at spawn; None: the application's default for the role.
+    pub model: Option<String>,
 }
 
 /// Builds an agent's base `CoreConfig`; the engine adds pool, approvals, prompt and metadata.
@@ -85,7 +91,7 @@ pub type ConfigFactory = Arc<dyn Fn(&AgentSpec) -> CoreConfig + Send + Sync>;
 
 pub(crate) enum Req {
     CreateProject { name: String, root: PathBuf, task: String, reply: oneshot::Sender<Result<String, String>> },
-    Spawn { project: String, name: String, task: String, reply: oneshot::Sender<Result<String, String>> },
+    Spawn { project: String, name: String, task: String, folder: Option<String>, model: Option<String>, reply: oneshot::Sender<Result<String, String>> },
     Dismiss { project: String, name: String, reply: oneshot::Sender<Result<String, String>> },
     Message { from: AgentKey, to: Vec<String>, text: String, reply: oneshot::Sender<Result<String, String>> },
     List { project: String, reply: oneshot::Sender<Result<String, String>> },
@@ -269,8 +275,8 @@ impl Engine {
             Req::CreateProject { name, root, task, reply } => {
                 let _ = reply.send(self.create_project(name, root, task));
             }
-            Req::Spawn { project, name, task, reply } => {
-                let _ = reply.send(self.spawn_worker(&project, name, task));
+            Req::Spawn { project, name, task, folder, model, reply } => {
+                let _ = reply.send(self.spawn_worker(&project, name, task, folder, model));
             }
             Req::Dismiss { project, name, reply } => {
                 let _ = reply.send(self.dismiss(&project, &name));
@@ -358,6 +364,8 @@ impl Engine {
                             role: a.role,
                             task: a.task.clone(),
                             dismissed: a.dismissed,
+                            folder: a.folder.clone(),
+                            model: a.model.clone(),
                             notify: p.subs.get(&a.name).map(|v| v.iter().map(|s| s.label()).collect()).unwrap_or_default(),
                         })
                         .collect(),
@@ -403,7 +411,7 @@ impl Engine {
             name,
             root: root.clone(),
             created: now(),
-            agents: vec![AgentRecord { name: PRIMARY.into(), role: Role::Primary, task: task.clone(), session: None, created: now(), dismissed: false }],
+            agents: vec![AgentRecord { name: PRIMARY.into(), role: Role::Primary, task: task.clone(), session: None, created: now(), dismissed: false, folder: None, model: None }],
         };
         self.store.save_project(&file).map_err(|e| e.to_string())?;
         if let Some(base) = root.parent() {
@@ -417,8 +425,24 @@ impl Engine {
         Ok(id)
     }
 
-    fn spawn_worker(&mut self, project: &str, name: String, task: String) -> Result<String, String> {
+    fn spawn_worker(&mut self, project: &str, name: String, task: String, folder: Option<String>, model: Option<String>) -> Result<String, String> {
         let p = self.projects.get_mut(project).ok_or("no such project")?;
+        // A folder relative to the project root; it must exist (create the worktree first).
+        let folder = match folder.map(|f| f.trim().to_string()).filter(|f| !f.is_empty()) {
+            None => None,
+            Some(f) => {
+                let path = PathBuf::from(&f);
+                let path = if path.is_absolute() { path } else { p.file.root.join(path) };
+                if !path.is_dir() {
+                    return Err(format!("folder {} does not exist: create it (e.g. the git worktree) before spawning", path.display()));
+                }
+                Some(std::fs::canonicalize(&path).map(plain_path).unwrap_or(path))
+            }
+        };
+        let model = match model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()) {
+            None => None,
+            Some(m) => Some(resolve_model(&m)?),
+        };
         if !store::valid_agent_name(&name) {
             return Err(format!("invalid name `{name}`: use 1-32 lowercase letters, digits and '-', starting with a letter"));
         }
@@ -428,11 +452,13 @@ impl Engine {
         if task.trim().is_empty() {
             return Err("`task` is required".into());
         }
-        p.file.agents.push(AgentRecord { name: name.clone(), role: Role::Worker, task: task.clone(), session: None, created: now(), dismissed: false });
+        let detail = [folder.as_ref().map(|f| format!("in {}", f.display())), model.as_ref().map(|m| format!("on {m}"))].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        p.file.agents.push(AgentRecord { name: name.clone(), role: Role::Worker, task: task.clone(), session: None, created: now(), dismissed: false, folder, model });
         self.store.save_project(&p.file).map_err(|e| e.to_string())?;
         self.start_core(project, &name, Role::Worker, None, Some(task));
         self.changed();
-        Ok(format!("spawned `{name}`; it starts on its task now and will report with a message"))
+        let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+        Ok(format!("spawned `{name}`{detail}; it starts on its task now and will report with a message"))
     }
 
     fn dismiss(&mut self, project: &str, name: &str) -> Result<String, String> {
@@ -535,7 +561,14 @@ impl Engine {
         for a in p.file.agents.iter().filter(|a| !a.dismissed) {
             let st = states.get(&AgentKey::new(project, &a.name)).map(state_label).unwrap_or("stopped");
             let role = if a.role == Role::Primary { "primary" } else { "agent" };
-            out.push_str(&format!("- {} ({role}, {st}): {}\n", a.name, one_line(&a.task, 160)));
+            let mut extra = String::new();
+            if let Some(m) = &a.model {
+                extra.push_str(&format!(", {m}"));
+            }
+            if let Some(f) = &a.folder {
+                extra.push_str(&format!(", in {}", f.display()));
+            }
+            out.push_str(&format!("- {} ({role}, {st}{extra}): {}\n", a.name, one_line(&a.task, 160)));
         }
         for (owner, subs) in &p.subs {
             for s in subs {
@@ -770,6 +803,7 @@ impl Engine {
     /// Spawn a core and its forwarder. `task`: first message for a new agent.
     fn start_core(&mut self, project: &str, name: &str, role: Role, resume: Option<PathBuf>, task: Option<String>) {
         let Some(p) = self.projects.get(project) else { return };
+        let rec = p.file.agents.iter().find(|a| a.name == name && !a.dismissed);
         let spec = AgentSpec {
             project: project.into(),
             project_name: p.file.name.clone(),
@@ -778,6 +812,8 @@ impl Engine {
             role,
             resume,
             first_primary: role == Role::Primary && self.primaries_started == 0,
+            folder: rec.and_then(|a| a.folder.clone()).filter(|f| f.is_dir()).unwrap_or_else(|| p.file.root.clone()),
+            model: rec.and_then(|a| a.model.clone()),
         };
         if role == Role::Primary {
             self.primaries_started += 1;
@@ -788,9 +824,15 @@ impl Engine {
         cfg.approvals = Some(approvals.with_project(p.allow.clone(), None));
         cfg.pool = Some(Arc::new(team::TeamPort { engine: self.handle.clone(), key: key.clone(), role }));
         cfg.subagent = None;
-        cfg.cwd = spec.root.clone();
+        cfg.cwd = spec.folder.clone();
+        if let Some(m) = &spec.model {
+            cfg.model = m.clone();
+        }
         cfg.resume = spec.resume.clone();
-        let prompt = team::role_prompt(role, name, &spec.project_name, &spec.root);
+        let mut prompt = team::role_prompt(role, name, &spec.project_name, &spec.root);
+        if spec.folder != spec.root {
+            prompt.push_str(&format!(" Your working folder is {}: your shell starts there and relative paths resolve there.", spec.folder.display()));
+        }
         cfg.role_prompt = Some(cfg.role_prompt.unwrap_or_default() + &prompt);
         cfg.metadata.insert("project".into(), serde_json::json!(project));
         cfg.metadata.insert("project_name".into(), serde_json::json!(spec.project_name));
@@ -863,6 +905,20 @@ async fn forward(
     }
     let _ = (&mut core.task).await;
     let _ = engine.tx.send(Req::Ended { key });
+}
+
+/// Model ids for `team spawn`: a registry id, or `flash` / `pro`.
+fn resolve_model(m: &str) -> Result<String, String> {
+    let reg = dl_provider::models::registry();
+    let id = match m {
+        "flash" => "deepseek-flash",
+        "pro" => "deepseek-v4-pro",
+        other => other,
+    };
+    match reg.lookup(id) {
+        Some(_) => Ok(id.to_string()),
+        None => Err(format!("unknown model `{m}`: use flash, pro or one of {}", reg.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "))),
+    }
 }
 
 fn note(n: &str) -> String {

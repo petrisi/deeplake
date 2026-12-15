@@ -21,6 +21,12 @@ pub struct AgentRecord {
     pub created: String,
     #[serde(default)]
     pub dismissed: bool,
+    /// Working folder when it is not the project root (e.g. a git worktree).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+    /// Model when it is not the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,7 +144,7 @@ mod tests {
             name: "My Report!".into(),
             root: d.join("r"),
             created: "2026-12-15T10:00:00Z".into(),
-            agents: vec![AgentRecord { name: "primary".into(), role: Role::Primary, task: "t".into(), session: None, created: "x".into(), dismissed: false }],
+            agents: vec![AgentRecord { name: "primary".into(), role: Role::Primary, task: "t".into(), session: None, created: "x".into(), dismissed: false, folder: None, model: None }],
         };
         assert!(p.id.starts_with("my-report-"), "{}", p.id);
         s.save_project(&p).unwrap();

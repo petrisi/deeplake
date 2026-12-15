@@ -211,10 +211,11 @@ fn memory_config(cfg: &config::Config, mock: bool) -> dl_core::MemoryConfig {
 fn project_factory(cfg: Arc<config::Config>, model: String, effort: Option<String>, mock: bool, sessions_dir: Option<std::path::PathBuf>) -> dl_engine::ConfigFactory {
     Arc::new(move |spec: &dl_engine::AgentSpec| {
         let reg = models::registry();
-        let m = match spec.role {
+        let m = spec.model.clone().unwrap_or_else(|| match spec.role {
             dl_engine::Role::Primary => model.clone(),
             dl_engine::Role::Worker => reg.role("worker").map(String::from).unwrap_or_else(|| model.clone()),
-        };
+        });
+        // Skills from the project root (its .deeplake/skills), whatever folder the agent works in.
         let mut c = base_core_config(&cfg, &m, effort.clone(), spec.root.clone(), sessions_dir.clone());
         if spec.role == dl_engine::Role::Primary && sessions_dir.is_some() {
             let mut mc = memory_config(&cfg, mock);
