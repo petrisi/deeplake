@@ -1,17 +1,13 @@
 //! Live tests against the DeepSeek API. Opt-in (spends tokens):
 //!   DEEPLAKE_API_KEY=sk-... cargo test -p dl-core --test live -- --ignored --nocapture
 //! Models come from the built-in registry roles; DL_LIVE_MODEL / DL_SUB_MODEL override them.
-//! DL_EMBED_URL (an OpenAI-compatible `/v1/embeddings` server) enables the embedding tests.
+//! Embedding tests download the local model (granite) on first use; DL_NO_EMBED=1 skips them.
 
 use dl_core::{AgentState, Command, CoreConfig, Event, tools::ShellKind};
 use dl_provider::Provider;
 use dl_provider::models;
 use std::sync::Arc;
 use std::time::Duration;
-
-fn embed_url() -> String {
-    std::env::var("DL_EMBED_URL").unwrap_or_else(|_| "http://localhost:11434/v1".into())
-}
 
 /// The same routing as the app: one DeepSeek client, capped at 8 requests in flight.
 fn provider() -> Arc<dyn Provider> {
@@ -339,8 +335,8 @@ async fn live_cross_session_memory() {
         skill_hint_min_score: None,
         memory: Some(dl_core::MemoryConfig { paths: paths.clone(), sync: false, digests: true, idle_minutes: 60, catch_up: 0, hint_min_score: Some(5.0) }),
         embeddings: use_embeddings.then(|| dl_core::embeddings::EmbedConfig {
-            model: role("DL_EMBED_MODEL", "embed"),
-            url: embed_url(),
+            model: std::env::var("DL_EMBED_MODEL").unwrap_or_else(|_| "granite".into()),
+            download: true,
             skill_hint_similarity: 0.58,
             history_hint_similarity: dl_core::HISTORY_HINT_SIMILARITY,
         }),

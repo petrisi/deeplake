@@ -30,7 +30,8 @@ pub const SAMPLE: &str = r#"# deeplake configuration
 # digest_catch_up = 3            # earlier sessions to digest at start
 # history_hints = true           # suggest relevant past sessions/learnings on the first message
 # history_hint_min_score = 25.0
-# embeddings = true              # semantic search with the registry's `embed` model (none built in)
+# embeddings = true              # local semantic search (downloads a ~160 MB model on first use)
+# embed_model = "granite"        # granite | gte-modernbert
 # skill_hint_min_similarity = 0.58
 # history_hint_min_similarity = 0.58
 # subagents = true               # enable the agent tool (model: registry role "subagent")
@@ -66,6 +67,7 @@ pub struct Config {
     pub history_hints: Option<bool>,
     pub history_hint_min_score: Option<f32>,
     pub embeddings: Option<bool>,
+    pub embed_model: Option<String>,
     pub skill_hint_min_similarity: Option<f32>,
     pub history_hint_min_similarity: Option<f32>,
     pub subagents: Option<bool>,
