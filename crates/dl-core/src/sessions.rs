@@ -51,6 +51,11 @@ impl SessionSummary {
     pub fn is_subagent(&self) -> bool {
         self.role.as_deref() == Some("subagent")
     }
+
+    /// A standalone session (not a project agent or a subagent).
+    pub fn is_standalone(&self) -> bool {
+        matches!(self.role.as_deref(), None | Some("session"))
+    }
 }
 
 /// All sessions in `dir`, most recently modified first. Sessions without user turns are skipped.

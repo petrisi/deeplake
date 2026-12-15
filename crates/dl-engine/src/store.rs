@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 pub enum Role {
     Primary,
     Worker,
+    /// A standalone session (the Sessions list), outside any project.
+    Solo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+#[cfg(test)]
 use tokio::sync::mpsc::UnboundedSender;
 
 pub(crate) const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -83,12 +84,14 @@ struct Rects {
 
 /// Where the view's commands go: a core directly, or an agent through the engine.
 pub enum Sink {
+    /// A core driven directly (tests).
+    #[cfg(test)]
     Core(UnboundedSender<Command>),
     Agent(dl_engine::EngineHandle, dl_engine::AgentKey),
 }
 
 /// Slash commands the project shell handles instead of the session view.
-pub const SHELL_COMMANDS: &[&str] = &["projects", "pool", "pause", "resume", "project", "agent", "quit", "exit", "q"];
+pub const SHELL_COMMANDS: &[&str] = &["projects", "pool", "pause", "resume", "project", "agent", "sessions", "new", "close", "quit", "exit", "q"];
 
 pub struct App {
     cmd: Sink,
@@ -161,6 +164,8 @@ pub struct App {
     approval_note: Option<String>,
     /// A shell-level slash command typed here (project mode), for the shell to run.
     pub shell_cmd: Option<String>,
+    /// A standalone session: no project-wide approval choice.
+    solo: bool,
 }
 
 /// Keys that insert a newline, as advertised. Windows reports Shift with Enter through the console
@@ -168,6 +173,7 @@ pub struct App {
 pub const NEWLINE_KEYS: &str = if cfg!(windows) { "Shift+Enter, Ctrl+J or \\+Enter" } else { "Alt+Enter, Ctrl+J or \\+Enter" };
 
 impl App {
+    #[cfg(test)]
     pub fn new(cmd: UnboundedSender<Command>, model: String, provider: String) -> Self {
         Self::with_sink(Sink::Core(cmd), model, provider)
     }
@@ -177,6 +183,17 @@ impl App {
         let mut a = Self::with_sink(Sink::Agent(engine, key), model, provider);
         a.items = vec![Item::Notice(format!(
             "Enter sends to this agent · {NEWLINE_KEYS} newline · Esc cancels · F5 projects · F6 agents · F7/F8 previous/next              agent · F9 next waiting for you · F10 pause/resume · /help"
+        ))];
+        a
+    }
+
+    /// A standalone session view (Sessions), run by the engine.
+    pub fn for_session(engine: dl_engine::EngineHandle, key: dl_engine::AgentKey, model: String, provider: String) -> Self {
+        let mut a = Self::with_sink(Sink::Agent(engine, key), model, provider);
+        a.solo = true;
+        a.items = vec![Item::Notice(format!(
+            "Session in the folder deeplake started from. Enter sends · {NEWLINE_KEYS} newline · Esc cancels · !cmd runs a shell \
+             command · F5 projects · F6 sessions · F7/F8 other running sessions · /close ends it · /help"
         ))];
         a
     }
@@ -238,6 +255,7 @@ impl App {
             approval_shown: None,
             approval_note: None,
             shell_cmd: None,
+            solo: false,
         }
     }
 
@@ -261,9 +279,6 @@ impl App {
         matches!(self.cmd, Sink::Agent(..))
     }
 
-    pub fn notice(&mut self, text: impl Into<String>) {
-        self.items.push(Item::Notice(text.into()));
-    }
 
     pub fn push_approval(&mut self, req: dl_core::safety::ApprovalRequest) {
         if self.approvals.is_empty() {
@@ -304,6 +319,7 @@ impl App {
 
     fn send(&self, c: Command) {
         match &self.cmd {
+            #[cfg(test)]
             Sink::Core(tx) => {
                 let _ = tx.send(c);
             }
@@ -617,7 +633,7 @@ impl App {
             match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.answer_approval(Decision::Once),
                 KeyCode::Char('a') | KeyCode::Char('A') => self.answer_approval(Decision::Session),
-                KeyCode::Char('p') | KeyCode::Char('P') => self.answer_approval(Decision::Project),
+                KeyCode::Char('p') | KeyCode::Char('P') if !self.solo => self.answer_approval(Decision::Project),
                 KeyCode::Char('d') | KeyCode::Char('D') => self.approval_note = Some(String::new()),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.answer_approval(Decision::Deny),
                 _ => {}
@@ -1001,10 +1017,6 @@ impl App {
             self.shell_cmd = Some(cmd.to_string());
             return;
         }
-        if self.in_project() && head == "sessions" {
-            self.items.push(Item::Notice("/sessions is not available in project mode: each agent keeps its own session".into()));
-            return;
-        }
         match parts.next().unwrap_or("") {
             "quit" | "exit" | "q" => self.quit = true,
             "model" => match parts.next() {
@@ -1065,7 +1077,10 @@ impl App {
                  Alt+↑/↓ browse tool calls (Esc stops browsing) · Ctrl+O expand/collapse the selected call · \
                  Ctrl+C clear/cancel/quit (twice). Input: !cmd runs a shell command in the project directory; its output \
                  is added to the agent's context. Learnings: /learnings to review facts proposed from session digests. Sessions: /sessions to browse, switch or reuse earlier work. Images: @path in a message, drag a file in, or Alt+V / /paste from the clipboard (/detach clears). \
-                 Jobs: F3 view · /jobs · /jobs cancel N. Commands: /model [id] · /compact [focus] · /clear · /quit"
+                 Jobs: F3 view · /jobs · /jobs cancel N. Commands: /model [id] · /compact [focus] · /clear · /quit. \
+                 Projects: F5 projects · F6 agents (in Sessions: the session list) · F7/F8 previous/next agent or session · \
+                 F9 next waiting for approval · F10 pause/resume all · /projects · /pool · /sessions · /new (session in the \
+                 launch folder) · /close (end this session) · /project new|rename|delete · /agent <name> · /pause · /resume"
                     .into(),
             )),
             other => self.items.push(Item::Error(format!("unknown command /{other} (try /help)"))),
@@ -1074,6 +1089,7 @@ impl App {
 
     // ---------------------------------------------------------------- rendering
 
+    #[cfg(test)]
     pub fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         self.draw_in(f, area);
@@ -1568,9 +1584,9 @@ impl App {
                 Span::styled(" y ", Style::default().fg(Color::Black).bg(OK)),
                 Span::raw(" once  "),
                 Span::styled(" a ", Style::default().fg(Color::Black).bg(WARN)),
-                Span::raw(" always (agent)  "),
-                Span::styled(" p ", Style::default().fg(Color::Black).bg(WARN)),
-                Span::raw(" always (project)  "),
+                Span::raw(if self.solo { " always (session)  " } else { " always (agent)  " }),
+                Span::styled(if self.solo { "" } else { " p " }, Style::default().fg(Color::Black).bg(WARN)),
+                Span::raw(if self.solo { "" } else { " always (project)  " }),
                 Span::styled(" n ", Style::default().fg(Color::Black).bg(ERR)),
                 Span::raw(" deny  "),
                 Span::styled(" d ", Style::default().fg(Color::Black).bg(ERR)),

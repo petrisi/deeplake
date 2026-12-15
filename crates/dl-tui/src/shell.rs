@@ -3,7 +3,7 @@
 use crate::app::{ACCENT, App, DIM, ERR, OK, SPINNER, WARN, fmt_cost, price_tag};
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use dl_core::AgentState;
-use dl_engine::{AgentKey, EngineEvent, EngineHandle, PRIMARY, Role, Snapshot};
+use dl_engine::{AgentKey, EngineEvent, EngineHandle, PRIMARY, Role, SESSIONS, Snapshot};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -23,11 +23,19 @@ pub struct ShellOpts {
     pub paths: Option<crate::MemPaths>,
     /// Account balance text, refreshed by the caller.
     pub balance: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    /// Folder deeplake was started in: new sessions run there.
+    pub launch_dir: PathBuf,
+    /// Where session logs are, for the Sessions list.
+    pub sessions_dir: Option<PathBuf>,
+    /// Open this session at start: (folder, log).
+    pub resume: Option<(PathBuf, PathBuf)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
     Projects,
+    /// Standalone sessions: running ones and the history.
+    Sessions,
     Pool(String),
     Agent(AgentKey),
 }
@@ -49,15 +57,29 @@ enum Quit {
     Stopping(Instant),
 }
 
+#[derive(Clone)]
+enum SessionRow {
+    /// A running session: key, folder, log.
+    Running(AgentKey, PathBuf, Option<PathBuf>),
+    /// Index into the history.
+    Past(usize),
+}
+
 pub enum UiMsg {
     Created(Result<String, String>),
+    Session(Result<AgentKey, String>),
     Done(Result<String, String>),
 }
 
 pub struct Shell {
     engine: EngineHandle,
     opts: ShellOpts,
+    /// Projects only; standalone sessions are in `sessions`.
     snapshot: Snapshot,
+    sessions: Option<dl_engine::ProjectView>,
+    /// Past standalone sessions, loaded when the Sessions screen opens.
+    history: Vec<dl_core::sessions::SessionSummary>,
+    sel_session: usize,
     views: HashMap<AgentKey, App>,
     pub screen: Screen,
     sel_project: usize,
@@ -123,6 +145,9 @@ impl Shell {
             engine,
             opts,
             snapshot: Snapshot::default(),
+            sessions: None,
+            history: vec![],
+            sel_session: 0,
             views: HashMap::new(),
             screen: Screen::Projects,
             sel_project: 0,
@@ -144,7 +169,11 @@ impl Shell {
 
     fn view(&mut self, k: &AgentKey) -> &mut App {
         if !self.views.contains_key(k) {
-            let mut a = App::for_agent(self.engine.clone(), k.clone(), self.opts.model.clone(), self.opts.provider.clone());
+            let mut a = if k.project == SESSIONS {
+                App::for_session(self.engine.clone(), k.clone(), self.opts.model.clone(), self.opts.provider.clone())
+            } else {
+                App::for_agent(self.engine.clone(), k.clone(), self.opts.model.clone(), self.opts.provider.clone())
+            };
             a.picker = self.picker.clone();
             a.paths = self.opts.paths.clone();
             self.views.insert(k.clone(), a);
@@ -172,15 +201,25 @@ impl Shell {
                 }
                 self.view(&k).push_approval(req);
             }
-            EngineEvent::Changed(s) => {
+            EngineEvent::Changed(mut s) => {
+                self.sessions = s.projects.iter().position(|p| p.id == SESSIONS).map(|i| s.projects.remove(i));
                 self.snapshot = s;
+                if let Some(sv) = &self.sessions {
+                    let keys: Vec<AgentKey> = sv.agents.iter().map(|a| AgentKey::new(SESSIONS, &a.name)).collect();
+                    // Closed sessions leave; their logs stay in the history.
+                    self.views.retain(|k, _| k.project != SESSIONS || keys.contains(k));
+                    for k in keys {
+                        self.view(&k);
+                    }
+                }
                 let ids: HashSet<String> = self.snapshot.projects.iter().map(|p| p.id.clone()).collect();
-                self.views.retain(|k, _| ids.contains(&k.project) || !self.deleted.contains(&k.project));
+                self.views.retain(|k, _| k.project == SESSIONS || ids.contains(&k.project) || !self.deleted.contains(&k.project));
                 let keys: Vec<AgentKey> = self.snapshot.projects.iter().flat_map(|p| p.agents.iter().map(|a| AgentKey::new(&p.id, &a.name))).collect();
                 for k in keys {
                     self.view(&k);
                 }
-                self.sel_project = self.sel_project.min(self.snapshot.projects.len().saturating_sub(1));
+                // Row 0 is Sessions; projects follow.
+                self.sel_project = self.sel_project.min(self.snapshot.projects.len());
             }
             EngineEvent::Paused(p) => self.paused = p,
             EngineEvent::Notice(s) => self.say(s),
@@ -203,6 +242,11 @@ impl Shell {
                     f.busy = false;
                 }
             }
+            UiMsg::Session(Ok(k)) => {
+                self.view(&k);
+                self.open_agent(k);
+            }
+            UiMsg::Session(Err(e)) => self.say(format!("error: {e}")),
             UiMsg::Done(r) => match r {
                 Ok(m) => self.say(m),
                 Err(e) => self.say(format!("error: {e}")),
@@ -221,6 +265,9 @@ impl Shell {
     }
 
     fn project_name(&self, id: &str) -> String {
+        if id == SESSIONS {
+            return "Sessions".into();
+        }
         self.snapshot.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string())
     }
 
@@ -228,13 +275,54 @@ impl Shell {
         match &self.screen {
             Screen::Pool(p) => Some(p.clone()),
             Screen::Agent(k) => Some(k.project.clone()),
-            Screen::Projects => self.snapshot.projects.get(self.sel_project).map(|p| p.id.clone()),
+            Screen::Projects => self.sel_project.checked_sub(1).and_then(|i| self.snapshot.projects.get(i)).map(|p| p.id.clone()),
+            Screen::Sessions => Some(SESSIONS.into()),
         }
+    }
+
+    /// Open the Sessions screen; reloads the history from disk.
+    pub fn open_sessions(&mut self) {
+        self.history = match &self.opts.sessions_dir {
+            Some(d) => dl_core::sessions::list(d).into_iter().filter(|s| s.is_standalone()).take(200).collect(),
+            None => vec![],
+        };
+        if let Screen::Agent(k) = &self.screen {
+            if let Some(i) = self.agents_of(SESSIONS).iter().position(|x| x == k) {
+                self.sel_session = i;
+            }
+        }
+        self.sel_project = 0;
+        self.screen = Screen::Sessions;
+    }
+
+    /// Sessions screen rows: running sessions, then past ones that are not running.
+    fn session_rows(&self) -> Vec<SessionRow> {
+        let mut rows = vec![];
+        let mut running_logs = vec![];
+        if let Some(sv) = &self.sessions {
+            for a in &sv.agents {
+                running_logs.extend(a.session.clone());
+                rows.push(SessionRow::Running(AgentKey::new(SESSIONS, &a.name), a.folder.clone().unwrap_or_default(), a.session.clone()));
+            }
+        }
+        for (i, h) in self.history.iter().enumerate() {
+            if !running_logs.contains(&h.path) {
+                rows.push(SessionRow::Past(i));
+            }
+        }
+        rows
+    }
+
+    fn start_session(&mut self, folder: PathBuf, resume: Option<PathBuf>) {
+        let (engine, tx) = (self.engine.clone(), self.ui_tx.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(UiMsg::Session(engine.start_session(folder, resume).await));
+        });
     }
 
     /// Agents of a project in display order: active first, then dismissed.
     fn agents_of(&self, project: &str) -> Vec<AgentKey> {
-        let Some(p) = self.snapshot.projects.iter().find(|p| p.id == project) else { return vec![] };
+        let Some(p) = self.snapshot.projects.iter().chain(self.sessions.iter()).find(|p| p.id == project) else { return vec![] };
         let mut v: Vec<&dl_engine::AgentView> = p.agents.iter().collect();
         v.sort_by_key(|a| a.dismissed);
         v.into_iter().map(|a| AgentKey::new(&p.id, &a.name)).collect()
@@ -250,14 +338,17 @@ impl Shell {
             self.sel_agent = i;
         }
         if let Some(i) = self.snapshot.projects.iter().position(|p| p.id == k.project) {
-            self.sel_project = i;
+            self.sel_project = i + 1;
         }
         self.screen = Screen::Agent(k);
     }
 
     fn open_pool(&mut self, project: String) {
+        if project == SESSIONS {
+            return self.open_sessions();
+        }
         if let Some(i) = self.snapshot.projects.iter().position(|p| p.id == project) {
-            self.sel_project = i;
+            self.sel_project = i + 1;
         }
         if let Screen::Agent(k) = &self.screen {
             if let Some(i) = self.agents_of(&project).iter().position(|x| x == k) {
@@ -286,7 +377,7 @@ impl Shell {
 
     /// The next agent (after the shown one) that waits for an approval.
     fn next_attention(&mut self) {
-        let all: Vec<AgentKey> = self.snapshot.projects.iter().flat_map(|p| self.agents_of(&p.id)).collect();
+        let all: Vec<AgentKey> = self.agents_of(SESSIONS).into_iter().chain(self.snapshot.projects.iter().flat_map(|p| self.agents_of(&p.id))).collect();
         let start = match &self.screen {
             Screen::Agent(k) => all.iter().position(|x| x == k).map(|i| i + 1).unwrap_or(0),
             _ => 0,
@@ -347,6 +438,18 @@ impl Shell {
         });
     }
 
+    /// Stop a standalone session (only when idle); its log stays in the history.
+    fn close_session(&mut self, key: &AgentKey) {
+        if self.engine.state(key).is_some_and(|s| s != AgentState::Idle) {
+            self.say("the session is busy: Esc in it first, then close");
+            return;
+        }
+        self.engine.close_session(key);
+        self.views.remove(key);
+        self.unseen.remove(key);
+        self.open_sessions();
+    }
+
     fn do_delete(&mut self, id: String) {
         self.deleted.insert(id.clone());
         self.views.retain(|k, _| k.project != id);
@@ -364,6 +467,15 @@ impl Shell {
         let mut parts = cmd.split_whitespace();
         match parts.next().unwrap_or("") {
             "projects" => self.screen = Screen::Projects,
+            "sessions" => self.open_sessions(),
+            "new" => self.start_session(self.opts.launch_dir.clone(), None),
+            "close" => match &self.screen {
+                Screen::Agent(k) if k.project == SESSIONS => {
+                    let k = k.clone();
+                    self.close_session(&k);
+                }
+                _ => self.say("/close ends a standalone session (Sessions)"),
+            },
             "pool" => {
                 if let Some(p) = self.current_project() {
                     self.open_pool(p);
@@ -511,16 +623,48 @@ impl Shell {
             }
             Screen::Projects => {
                 let n = self.snapshot.projects.len();
+                let on_project = self.sel_project > 0;
                 match k.code {
                     KeyCode::Up => self.sel_project = self.sel_project.saturating_sub(1),
-                    KeyCode::Down if n > 0 => self.sel_project = (self.sel_project + 1).min(n - 1),
-                    KeyCode::Enter if n > 0 => {
-                        let id = self.snapshot.projects[self.sel_project].id.clone();
+                    KeyCode::Down => self.sel_project = (self.sel_project + 1).min(n),
+                    KeyCode::Enter if !on_project => self.open_sessions(),
+                    KeyCode::Enter => {
+                        let id = self.snapshot.projects[self.sel_project - 1].id.clone();
                         self.open_pool(id);
                     }
                     KeyCode::Char('n') if !ctrl => self.open_form(""),
-                    KeyCode::Char('r') if !ctrl && n > 0 => self.start_rename(),
-                    KeyCode::Char('d') if !ctrl && n > 0 => self.confirm_delete = self.current_project(),
+                    KeyCode::Char('r') if !ctrl && on_project => self.start_rename(),
+                    KeyCode::Char('d') if !ctrl && on_project => self.confirm_delete = self.current_project(),
+                    KeyCode::Char('q') if !ctrl => self.request_quit(),
+                    KeyCode::Char('c') | KeyCode::Char('d') if ctrl => self.request_quit(),
+                    _ => {}
+                }
+            }
+            Screen::Sessions => {
+                let rows = self.session_rows();
+                let n = rows.len();
+                match k.code {
+                    KeyCode::Up => self.sel_session = self.sel_session.saturating_sub(1),
+                    KeyCode::Down if n > 0 => self.sel_session = (self.sel_session + 1).min(n - 1),
+                    KeyCode::Enter if n > 0 => match rows[self.sel_session.min(n - 1)].clone() {
+                        SessionRow::Running(key, _, _) => self.open_agent(key),
+                        SessionRow::Past(i) => {
+                            let h = &self.history[i];
+                            let folder = PathBuf::from(&h.cwd);
+                            if folder.is_dir() {
+                                self.start_session(folder, Some(h.path.clone()));
+                            } else {
+                                self.say(format!("its folder {} no longer exists", h.cwd));
+                            }
+                        }
+                    },
+                    KeyCode::Char('n') if !ctrl => self.start_session(self.opts.launch_dir.clone(), None),
+                    KeyCode::Char('c') if !ctrl && n > 0 => {
+                        if let SessionRow::Running(key, _, _) = rows[self.sel_session.min(n - 1)].clone() {
+                            self.close_session(&key);
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Backspace => self.screen = Screen::Projects,
                     KeyCode::Char('q') if !ctrl => self.request_quit(),
                     KeyCode::Char('c') | KeyCode::Char('d') if ctrl => self.request_quit(),
                     _ => {}
@@ -622,6 +766,7 @@ impl Shell {
         self.draw_top(f, rows[0]);
         match self.screen.clone() {
             Screen::Projects => self.draw_projects(f, rows[1]),
+            Screen::Sessions => self.draw_sessions(f, rows[1]),
             Screen::Pool(p) => self.draw_pool(f, rows[1], &p),
             Screen::Agent(k) => self.view(&k).draw_in(f, rows[1]),
         }
@@ -668,6 +813,11 @@ impl Shell {
         let mut spans = vec![Span::styled(" deeplake ", Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))];
         let crumb = match &self.screen {
             Screen::Projects => " projects".to_string(),
+            Screen::Sessions => " sessions".to_string(),
+            Screen::Agent(k) if k.project == SESSIONS => {
+                let folder = self.sessions.as_ref().and_then(|p| p.agents.iter().find(|a| a.name == k.agent)).and_then(|a| a.folder.clone()).unwrap_or_default();
+                format!(" sessions › {} ({})", folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| folder.display().to_string()), k.agent)
+            }
             Screen::Pool(p) => format!(" {} › agents", self.project_name(p)),
             Screen::Agent(k) => format!(" {} › {}", self.project_name(&k.project), k.agent),
         };
@@ -715,14 +865,38 @@ impl Shell {
         let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(DIM)).title(" Projects ");
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let mut lines = vec![];
+        let mut lines = vec![Line::styled(format!("  {:<28} {:>7} {:<16} {:>9}  {}", "name", "agents", "status", "cost", "folder"), Style::default().fg(DIM))];
+        // Row 0: standalone sessions.
+        {
+            let keys = self.agents_of(SESSIONS);
+            let working = keys.iter().filter(|k| self.engine.state(k).is_some_and(|s| s != AgentState::Idle)).count();
+            let pending: usize = keys.iter().map(|k| self.pending(k)).sum();
+            let cost: f64 = keys.iter().map(|k| self.agent_usage(k).0).sum();
+            let (status, color) = if pending > 0 {
+                (format!("⚠ {pending} approval{}", if pending == 1 { "" } else { "s" }), ERR)
+            } else if working > 0 {
+                (format!("{working} working"), ACCENT)
+            } else {
+                (if keys.is_empty() { "—".to_string() } else { "idle".to_string() }, DIM)
+            };
+            let sel = self.sel_project == 0;
+            let style = if sel { Style::default().bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD) } else { Style::default() };
+            lines.push(Line::from(vec![
+                Span::styled(if sel { "▶ " } else { "  " }, style.fg(ACCENT)),
+                Span::styled(format!("{:<28}", "Sessions"), style.fg(ACCENT)),
+                Span::styled(format!(" {:>7} ", keys.len()), style),
+                Span::styled(format!("{:<16}", status), style.fg(color)),
+                Span::styled(format!(" {:>9}", fmt_cost(cost)), style),
+                Span::styled(if keys.iter().any(|k| self.unseen.contains(k)) { " ●" } else { "  " }, style.fg(OK)),
+                Span::styled(format!("standalone sessions · new ones run in {}", self.opts.launch_dir.display()), style.fg(DIM)),
+            ]));
+        }
         if self.snapshot.projects.is_empty() {
             lines.push(Line::raw(""));
             lines.push(Line::styled("  No projects yet. Press n to create one.", Style::default().fg(DIM)));
-        } else {
-            lines.push(Line::styled(format!("  {:<28} {:>7} {:<16} {:>9}  {}", "name", "agents", "status", "cost", "folder"), Style::default().fg(DIM)));
         }
         for (i, p) in self.snapshot.projects.iter().enumerate() {
+            let i = i + 1;
             let keys = self.agents_of(&p.id);
             let active = p.agents.iter().filter(|a| !a.dismissed).count();
             let working = keys.iter().filter(|k| self.engine.state(k).is_some_and(|s| s != AgentState::Idle)).count();
@@ -753,6 +927,61 @@ impl Shell {
         f.render_widget(
             Paragraph::new(Line::styled("↑↓ select · Enter open · n new · r rename · d delete · F9 next waiting · F10 pause/resume · q quit", Style::default().fg(DIM))),
             rows[1],
+        );
+    }
+
+    fn draw_sessions(&self, f: &mut Frame, area: Rect) {
+        let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(DIM)).title(" Sessions ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let rows = self.session_rows();
+        let w = inner.width as usize;
+        let mut lines = vec![Line::styled(format!("  {:<18} {:<24} {:<14} {:>8}  {}", "when", "folder", "state", "cost", "first message"), Style::default().fg(DIM))];
+        if rows.is_empty() {
+            lines.push(Line::styled("  No sessions yet. Press n to start one here.", Style::default().fg(DIM)));
+        }
+        let folder_name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+        for (i, r) in rows.iter().enumerate() {
+            let sel = i == self.sel_session;
+            let base = if sel { Style::default().bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD) } else { Style::default() };
+            let (when, folder, state, color, cost, first) = match r {
+                SessionRow::Running(k, folder, log) => {
+                    let s = self.engine.state(k).unwrap_or(AgentState::Idle);
+                    let (l, c) = if self.pending(k) > 0 { ("⚠ approval", ERR) } else { state_label(&s) };
+                    let h = log.as_ref().and_then(|p| self.history.iter().find(|h| &h.path == p));
+                    (
+                        format!("● running ({})", k.agent),
+                        folder_name(folder),
+                        l.to_string(),
+                        c,
+                        fmt_cost(self.agent_usage(k).0),
+                        h.map(|h| h.first_user.clone()).unwrap_or_default(),
+                    )
+                }
+                SessionRow::Past(i) => {
+                    let h = &self.history[*i];
+                    (h.created.clone(), folder_name(std::path::Path::new(&h.cwd)), format!("{} turns", h.turns), DIM, String::new(), h.first_user.clone())
+                }
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if sel { "▶ " } else { "  " }, base.fg(ACCENT)),
+                Span::styled(format!("{:<18} ", one_line(&when, 18)), base.fg(if matches!(r, SessionRow::Running(..)) { OK } else { DIM })),
+                Span::styled(format!("{:<24} ", one_line(&folder, 24)), base),
+                Span::styled(format!("{:<14}", state), base.fg(color)),
+                Span::styled(format!(" {:>8}  ", cost), base),
+                Span::styled(one_line(&first, w.saturating_sub(72)), base.fg(DIM)),
+            ]));
+        }
+        let parts = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+        let skip = self.sel_session.saturating_sub(parts[0].height.saturating_sub(2) as usize);
+        let lines: Vec<Line> = lines.into_iter().enumerate().filter(|(i, _)| *i == 0 || *i > skip).map(|(_, l)| l).collect();
+        f.render_widget(Paragraph::new(lines), parts[0]);
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!("↑↓ select · Enter open / resume · n new session in {} · c close · Esc projects · F7/F8 running sessions", self.opts.launch_dir.display()),
+                Style::default().fg(DIM),
+            )),
+            parts[1],
         );
     }
 
@@ -984,7 +1213,7 @@ mod tests {
         let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
         let (engine, mut ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
         let (ui_tx, mut ui) = mpsc::unbounded_channel();
-        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None };
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None };
         let mut sh = Shell::new(engine, opts, ui_tx);
         pump(&mut sh, &mut ev, &mut ui, "snapshot", |s| s.paused).await;
         assert!(screen(&mut sh).contains("No projects yet"));
@@ -1041,12 +1270,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sessions_row_new_session_and_close() {
+        let dir = std::env::temp_dir().join(format!("dl-shell-{}", dl_core::log::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
+        let (engine, mut ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
+        let (ui_tx, mut ui) = mpsc::unbounded_channel();
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None };
+        let mut sh = Shell::new(engine, opts, ui_tx);
+        pump(&mut sh, &mut ev, &mut ui, "snapshot", |s| s.sessions.is_some()).await;
+        let sc = screen(&mut sh);
+        assert!(sc.contains("Sessions") && sc.contains("standalone sessions"), "{sc}");
+        // Row 0 is Sessions: Enter opens the list, n starts a session in the launch folder.
+        sh.on_term(key(KeyCode::Enter));
+        assert!(screen(&mut sh).contains("No sessions yet"));
+        sh.on_term(key(KeyCode::Char('n')));
+        pump(&mut sh, &mut ev, &mut ui, "session", |s| matches!(&s.screen, Screen::Agent(k) if k.project == SESSIONS)).await;
+        sh.on_term(key(KeyCode::F(10)));
+        typ(&mut sh, "hello");
+        sh.on_term(key(KeyCode::Enter));
+        pump(&mut sh, &mut ev, &mut ui, "reply", |s| screen(s).contains("Mock reply")).await;
+        let sc = screen(&mut sh);
+        assert!(sc.contains("sessions ›") && sc.contains("(s1)"), "{sc}");
+        // F6 shows the running session in the list; /close ends it.
+        pump(&mut sh, &mut ev, &mut ui, "idle", |s| s.engine.busy().is_empty()).await;
+        sh.on_term(key(KeyCode::F(6)));
+        assert!(screen(&mut sh).contains("● running (s1)"));
+        sh.on_term(key(KeyCode::Enter));
+        typ(&mut sh, "/close");
+        sh.on_term(key(KeyCode::Enter));
+        pump(&mut sh, &mut ev, &mut ui, "closed", |s| s.sessions.as_ref().is_some_and(|p| p.agents.is_empty())).await;
+        assert!(matches!(sh.screen, Screen::Sessions));
+        sh.on_term(ctrl('c'));
+        pump(&mut sh, &mut ev, &mut ui, "stopped", |s| s.done).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn quit_asks_while_agents_work() {
         let dir = std::env::temp_dir().join(format!("dl-shell-{}", dl_core::log::new_id()));
         let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
         let (engine, mut ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
         let (ui_tx, mut ui) = mpsc::unbounded_channel();
-        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None };
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None };
         let mut sh = Shell::new(engine.clone(), opts, ui_tx);
         // Paused: the primary's first request is held, so it counts as busy.
         engine.create_project("Busy", dir.join("projects").join("busy"), "hello").await.unwrap();

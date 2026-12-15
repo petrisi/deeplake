@@ -20,6 +20,8 @@ use store::{AgentRecord, ProjectFile, Store};
 use tokio::sync::{mpsc, oneshot};
 
 pub const PRIMARY: &str = "primary";
+/// Reserved group holding standalone sessions; never saved as a project.
+pub const SESSIONS: &str = "_sessions";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AgentKey {
@@ -65,6 +67,8 @@ pub struct AgentView {
     pub dismissed: bool,
     pub folder: Option<PathBuf>,
     pub model: Option<String>,
+    /// Session log, once started.
+    pub session: Option<PathBuf>,
     /// Pending wake-ups (primary): labels like "#2 timer 9 min".
     pub notify: Vec<String>,
 }
@@ -78,7 +82,8 @@ pub struct AgentSpec {
     pub name: String,
     pub role: Role,
     pub resume: Option<PathBuf>,
-    /// The first primary of this process: it may run memory catch-up and knowledge sync.
+    /// The first agent with memory (primary or session) of this process: it may run memory
+    /// catch-up and knowledge sync.
     pub first_primary: bool,
     /// Working folder (project root unless the primary gave another).
     pub folder: PathBuf,
@@ -96,6 +101,9 @@ pub(crate) enum Req {
     Message { from: AgentKey, to: Vec<String>, text: String, reply: oneshot::Sender<Result<String, String>> },
     List { project: String, reply: oneshot::Sender<Result<String, String>> },
     Rename { project: String, name: String, reply: oneshot::Sender<Result<String, String>> },
+    /// A standalone session in `folder`, new or resumed from a log; replies with its agent name.
+    StartSession { folder: PathBuf, resume: Option<PathBuf>, reply: oneshot::Sender<Result<String, String>> },
+    CloseSession { name: String },
     Delete { project: String, reply: oneshot::Sender<Result<String, String>> },
     OwnerInput { key: AgentKey, text: String, images: Vec<String> },
     Core { key: AgentKey, cmd: Command },
@@ -150,6 +158,16 @@ impl EngineHandle {
     /// Any other core command (cancel, queue edits, compaction, …).
     pub fn command(&self, key: &AgentKey, cmd: Command) {
         let _ = self.tx.send(Req::Core { key: key.clone(), cmd });
+    }
+
+    /// Start a standalone session in `folder` (new, or resumed from `resume`); returns its key.
+    pub async fn start_session(&self, folder: PathBuf, resume: Option<PathBuf>) -> Result<AgentKey, String> {
+        self.ask(|reply| Req::StartSession { folder, resume, reply }).await.map(|n| AgentKey::new(SESSIONS, &n))
+    }
+
+    /// Stop a standalone session; its log stays in the session list.
+    pub fn close_session(&self, key: &AgentKey) {
+        let _ = self.tx.send(Req::CloseSession { name: key.agent.clone() });
     }
 
     pub async fn rename_project(&self, project: &str, name: &str) -> Result<String, String> {
@@ -287,6 +305,18 @@ impl Engine {
             Req::List { project, reply } => {
                 let _ = reply.send(self.list(&project));
             }
+            Req::StartSession { folder, resume, reply } => {
+                let _ = reply.send(self.start_session(folder, resume));
+            }
+            Req::CloseSession { name } => {
+                if let Some(p) = self.projects.get_mut(SESSIONS) {
+                    p.file.agents.retain(|a| a.name != name);
+                    if let Some(l) = p.live.get(&name) {
+                        let _ = l.commands.send(Command::Shutdown);
+                    }
+                }
+                self.changed();
+            }
             Req::Rename { project, name, reply } => {
                 let _ = reply.send(self.rename(&project, name));
             }
@@ -315,7 +345,9 @@ impl Engine {
                     if let Some(a) = p.file.agents.iter_mut().find(|a| a.name == key.agent && !a.dismissed) {
                         if a.session.as_ref() != Some(&path) {
                             a.session = Some(path);
-                            let _ = self.store.save_project(&p.file);
+                            if key.project != SESSIONS {
+                                let _ = self.store.save_project(&p.file);
+                            }
                         }
                     }
                 }
@@ -366,6 +398,7 @@ impl Engine {
                             dismissed: a.dismissed,
                             folder: a.folder.clone(),
                             model: a.model.clone(),
+                            session: a.session.clone(),
                             notify: p.subs.get(&a.name).map(|v| v.iter().map(|s| s.label()).collect()).unwrap_or_default(),
                         })
                         .collect(),
@@ -379,7 +412,9 @@ impl Engine {
     }
 
     fn restore(&mut self) {
-        for file in self.store.load_projects() {
+        let sessions = ProjectFile { id: SESSIONS.into(), name: "Sessions".into(), root: PathBuf::new(), created: now(), agents: vec![] };
+        self.projects.insert(SESSIONS.into(), Project { file: sessions, allow: Default::default(), live: BTreeMap::new(), subs: BTreeMap::new(), wakes: BTreeMap::new(), turn_start: BTreeMap::new(), last_end: BTreeMap::new(), last_msg: BTreeMap::new() });
+        for file in self.store.load_projects().into_iter().filter(|f| f.id != SESSIONS) {
             let id = file.id.clone();
             let agents: Vec<AgentRecord> = file.agents.iter().filter(|a| !a.dismissed).cloned().collect();
             self.projects.insert(id.clone(), Project { file, allow: Default::default(), live: BTreeMap::new(), subs: BTreeMap::new(), wakes: BTreeMap::new(), turn_start: BTreeMap::new(), last_end: BTreeMap::new(), last_msg: BTreeMap::new() });
@@ -487,7 +522,29 @@ impl Engine {
         Ok(format!("dismissed `{name}`"))
     }
 
+    /// A standalone session (new, or resumed from its log) in `folder`.
+    fn start_session(&mut self, folder: PathBuf, resume: Option<PathBuf>) -> Result<String, String> {
+        if !folder.is_dir() {
+            return Err(format!("{} is not a folder", folder.display()));
+        }
+        let p = self.projects.get_mut(SESSIONS).ok_or("no sessions group")?;
+        // An already running session is not started twice.
+        if let Some(r) = &resume {
+            if let Some(a) = p.file.agents.iter().find(|a| a.session.as_ref() == Some(r)) {
+                return Ok(a.name.clone());
+            }
+        }
+        let n = (1..).map(|i| format!("s{i}")).find(|n| !p.file.agents.iter().any(|a| &a.name == n)).unwrap();
+        p.file.agents.push(AgentRecord { name: n.clone(), role: Role::Solo, task: String::new(), session: resume.clone(), created: now(), dismissed: false, folder: Some(folder), model: None });
+        self.start_core(SESSIONS, &n, Role::Solo, resume, None);
+        self.changed();
+        Ok(n)
+    }
+
     fn rename(&mut self, project: &str, name: String) -> Result<String, String> {
+        if project == SESSIONS {
+            return Err("Sessions is not a project".into());
+        }
         let name = name.trim().to_string();
         if name.is_empty() {
             return Err("a project needs a name".into());
@@ -501,6 +558,9 @@ impl Engine {
 
     /// Remove a project from deeplake: its agents stop; its folder and session logs stay.
     fn delete(&mut self, project: &str) -> Result<String, String> {
+        if project == SESSIONS {
+            return Err("Sessions is not a project".into());
+        }
         let p = self.projects.remove(project).ok_or("no such project")?;
         for l in p.live.values() {
             let _ = l.commands.send(Command::Shutdown);
@@ -584,7 +644,8 @@ impl Engine {
 
     fn owner_input(&mut self, key: &AgentKey, text: String, images: Vec<String>) {
         let notice = format!("{} The owner told {}: \"{}\"", dl_core::log::NOTICE, key.agent, one_line(&text, 2000));
-        for n in self.active_names(&key.project) {
+        // Standalone sessions are not a team: nothing is relayed.
+        for n in self.active_names(&key.project).into_iter().filter(|_| key.project != SESSIONS) {
             if n != key.agent {
                 self.send(&AgentKey::new(&key.project, &n), Command::Deliver { source: UserSource::Notice, text: notice.clone(), wake: false });
             }
@@ -811,33 +872,43 @@ impl Engine {
             name: name.into(),
             role,
             resume,
-            first_primary: role == Role::Primary && self.primaries_started == 0,
+            first_primary: role != Role::Worker && self.primaries_started == 0,
             folder: rec.and_then(|a| a.folder.clone()).filter(|f| f.is_dir()).unwrap_or_else(|| p.file.root.clone()),
             model: rec.and_then(|a| a.model.clone()),
         };
-        if role == Role::Primary {
+        if role != Role::Worker {
             self.primaries_started += 1;
         }
         let key = AgentKey::new(project, name);
         let mut cfg = (self.factory)(&spec);
         let (approvals, approvals_rx) = Approvals::new();
-        cfg.approvals = Some(approvals.with_project(p.allow.clone(), None));
-        cfg.pool = Some(Arc::new(team::TeamPort { engine: self.handle.clone(), key: key.clone(), role }));
-        cfg.subagent = None;
+        // A session's "always" is its own; in a project it can be shared by the team.
+        let allow = if role == Role::Solo { AllowSet::default() } else { p.allow.clone() };
+        cfg.approvals = Some(approvals.with_project(allow, None));
+        if role != Role::Solo {
+            cfg.pool = Some(Arc::new(team::TeamPort { engine: self.handle.clone(), key: key.clone(), role }));
+            cfg.subagent = None;
+        }
         cfg.cwd = spec.folder.clone();
         if let Some(m) = &spec.model {
             cfg.model = m.clone();
         }
         cfg.resume = spec.resume.clone();
-        let mut prompt = team::role_prompt(role, name, &spec.project_name, &spec.root);
-        if spec.folder != spec.root {
+        let mut prompt = if role == Role::Solo { String::new() } else { team::role_prompt(role, name, &spec.project_name, &spec.root) };
+        if spec.folder != spec.root && role != Role::Solo {
             prompt.push_str(&format!(" Your working folder is {}: your shell starts there and relative paths resolve there.", spec.folder.display()));
         }
-        cfg.role_prompt = Some(cfg.role_prompt.unwrap_or_default() + &prompt);
-        cfg.metadata.insert("project".into(), serde_json::json!(project));
-        cfg.metadata.insert("project_name".into(), serde_json::json!(spec.project_name));
-        cfg.metadata.insert("agent_name".into(), serde_json::json!(name));
-        cfg.metadata.insert("role".into(), serde_json::json!(if role == Role::Primary { "primary" } else { "worker" }));
+        if !prompt.is_empty() {
+            cfg.role_prompt = Some(cfg.role_prompt.unwrap_or_default() + &prompt);
+        }
+        if role == Role::Solo {
+            cfg.metadata.insert("role".into(), serde_json::json!("session"));
+        } else {
+            cfg.metadata.insert("project".into(), serde_json::json!(project));
+            cfg.metadata.insert("project_name".into(), serde_json::json!(spec.project_name));
+            cfg.metadata.insert("agent_name".into(), serde_json::json!(name));
+            cfg.metadata.insert("role".into(), serde_json::json!(if role == Role::Primary { "primary" } else { "worker" }));
+        }
         let core = dl_core::spawn(self.provider.clone(), cfg);
         if let Some(t) = task {
             let _ = core.commands.send(Command::Submit(t));

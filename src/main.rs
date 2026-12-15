@@ -35,18 +35,12 @@ struct Cli {
     /// Do not write a session log file.
     #[arg(long)]
     no_save: bool,
-    /// Continue the most recent session started in this directory.
+    /// Open the most recent standalone session started in this directory.
     #[arg(long, short = 'c')]
     r#continue: bool,
-    /// Resume a session by id (prefix is enough; see `deeplake sessions`).
+    /// Open a session by id (prefix is enough; see `deeplake sessions`).
     #[arg(long, short = 'r', value_name = "ID")]
     resume: Option<String>,
-    /// Optional agent name stored in the session metadata (single-session mode).
-    #[arg(long)]
-    name: Option<String>,
-    /// One session in the current folder, without projects (implied by --continue and --resume).
-    #[arg(long)]
-    single: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -207,17 +201,23 @@ fn memory_config(cfg: &config::Config, mock: bool) -> dl_core::MemoryConfig {
     }
 }
 
-/// Core settings for a project agent: the primary keeps memory (digests); workers don't.
+/// Core settings per agent: primaries and standalone sessions keep memory (digests), workers
+/// don't; standalone sessions get one-shot subagents, as in qwenlake.
 fn project_factory(cfg: Arc<config::Config>, model: String, effort: Option<String>, mock: bool, sessions_dir: Option<std::path::PathBuf>) -> dl_engine::ConfigFactory {
     Arc::new(move |spec: &dl_engine::AgentSpec| {
         let reg = models::registry();
         let m = spec.model.clone().unwrap_or_else(|| match spec.role {
-            dl_engine::Role::Primary => model.clone(),
+            dl_engine::Role::Primary | dl_engine::Role::Solo => model.clone(),
             dl_engine::Role::Worker => reg.role("worker").map(String::from).unwrap_or_else(|| model.clone()),
         });
-        // Skills from the project root (its .deeplake/skills), whatever folder the agent works in.
-        let mut c = base_core_config(&cfg, &m, effort.clone(), spec.root.clone(), sessions_dir.clone());
-        if spec.role == dl_engine::Role::Primary && sessions_dir.is_some() {
+        // Skills from the project root (its .deeplake/skills); a session uses its own folder.
+        let skills_root = if spec.role == dl_engine::Role::Solo { spec.folder.clone() } else { spec.root.clone() };
+        let mut c = base_core_config(&cfg, &m, effort.clone(), skills_root, sessions_dir.clone());
+        if spec.role == dl_engine::Role::Solo && cfg.subagents.unwrap_or(true) {
+            let sub = reg.role("subagent").unwrap_or(&m).to_string();
+            c.subagent = Some(dl_core::subagent::SubagentConfig { max_parallel: subagent_parallel(&cfg, &sub), model: sub, max_steps: cfg.subagent_max_steps.unwrap_or(40) });
+        }
+        if spec.role != dl_engine::Role::Worker && sessions_dir.is_some() {
             let mut mc = memory_config(&cfg, mock);
             if !spec.first_primary {
                 // One catch-up and knowledge sync per process.
@@ -386,13 +386,27 @@ async fn real_main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        None if !(cli.single || cli.resume.is_some() || cli.r#continue) => {
+        None => {
             let provider: Arc<dyn Provider> = if cli.mock { Arc::new(MockProvider::default()) } else { Arc::new(s.provider()?) };
             let name = provider.name().to_string();
             let sessions_dir = if cli.no_save { None } else { s.cfg.sessions_dir.clone().or_else(dl_core::default_sessions_dir) };
+            let launch_dir = std::env::current_dir()?;
+            // -c / -r: open that standalone session directly.
+            let resume = match (&cli.resume, cli.r#continue, &sessions_dir) {
+                (Some(id), _, Some(dir)) => Some(dl_core::sessions::find(dir, id).map_err(|e| anyhow::anyhow!(e))?),
+                (None, true, Some(dir)) => Some(
+                    dl_core::sessions::list(dir)
+                        .into_iter()
+                        .find(|x| x.cwd == launch_dir.display().to_string() && x.is_standalone())
+                        .ok_or_else(|| anyhow::anyhow!("no previous session in {}", launch_dir.display()))?,
+                ),
+                (Some(_), _, None) | (None, true, None) => anyhow::bail!("sessions are not saved (--no-save)"),
+                _ => None,
+            }
+            .map(|x| (std::path::PathBuf::from(&x.cwd), x.path));
             let store_dir = dl_engine::store::Store::default_dir().ok_or_else(|| anyhow::anyhow!("no data folder"))?;
             let store = dl_engine::store::Store::new(store_dir);
-            let base_dir = store.load_workspace().last_base.unwrap_or(std::env::current_dir()?);
+            let base_dir = store.load_workspace().last_base.unwrap_or_else(|| launch_dir.clone());
             let paths = sessions_dir.clone().map(|d| {
                 let p = historycmd::paths(&s.cfg);
                 let sync = historycmd::sync_enabled(&s.cfg, &p);
@@ -413,59 +427,10 @@ async fn real_main() -> anyhow::Result<()> {
                 }
             }
             let cfg = Arc::new(s.cfg);
-            let factory = project_factory(cfg, model.clone(), effort, cli.mock, sessions_dir);
+            let factory = project_factory(cfg, model.clone(), effort, cli.mock, sessions_dir.clone());
             let (engine, events) = dl_engine::start(provider, factory, store);
-            dl_tui::run_projects(engine, events, dl_tui::shell::ShellOpts { model, provider: name, base_dir, paths, balance: Some(brx) }).await
-        }
-        None => {
-            // Each endpoint caps its own in-flight requests (its slots), shared by the agent and its subagents.
-            let provider: Arc<dyn Provider> = if cli.mock { Arc::new(MockProvider::default()) } else { Arc::new(s.provider()?) };
-            let sessions_dir = if cli.no_save { None } else { s.cfg.sessions_dir.clone().or_else(dl_core::default_sessions_dir) };
-            let cwd = std::env::current_dir()?;
-            let (approvals, approvals_rx) = dl_core::safety::Approvals::new();
-            let resume = match (&cli.resume, cli.r#continue, &sessions_dir) {
-                (Some(id), _, Some(dir)) => Some(dl_core::sessions::find(dir, id).map_err(|e| anyhow::anyhow!(e))?.path),
-                (None, true, Some(dir)) => Some(
-                    dl_core::sessions::latest_for_cwd(dir, &cwd)
-                        .ok_or_else(|| anyhow::anyhow!("no previous session in {}", cwd.display()))?
-                        .path,
-                ),
-                (Some(_), _, None) | (None, true, None) => anyhow::bail!("sessions are not saved (--no-save)"),
-                _ => None,
-            };
-            let mut cfg = base_core_config(&s.cfg, &model, effort, cwd, sessions_dir);
-            if let Some(l) = &cfg.skills {
-                for (p, e) in &l.errors {
-                    eprintln!("skill library: {}: {e}", p.display());
-                }
-            }
-            cfg.resume = resume;
-            if let Some(n) = cli.name {
-                cfg.metadata.insert("agent_name".into(), serde_json::json!(n));
-            }
-            cfg.subagent = s.cfg.subagents.unwrap_or(true).then(|| {
-                let sub = reg.role("subagent").unwrap_or(&model).to_string();
-                dl_core::subagent::SubagentConfig { max_parallel: subagent_parallel(&s.cfg, &sub), model: sub, max_steps: s.cfg.subagent_max_steps.unwrap_or(40) }
-            });
-            cfg.approvals = Some(approvals.clone());
-            cfg.memory = (!cli.no_save).then(|| memory_config(&s.cfg, cli.mock));
-            let name = provider.name().to_string();
-            let picker_paths = cfg.sessions_dir.clone().map(|d| {
-                let p = historycmd::paths(&s.cfg);
-                let sync = historycmd::sync_enabled(&s.cfg, &p);
-                dl_tui::MemPaths { sessions: d, knowledge: p.knowledge, sync }
-            });
-            let (mut cfg, mut approvals_rx) = (cfg, approvals_rx);
-            loop {
-                let core = dl_core::spawn(provider.clone(), cfg.clone());
-                let next = dl_tui::run(core, model.clone(), name.clone(), Some(approvals_rx), picker_paths.clone()).await?;
-                // `/sessions` → Enter: resume the chosen session in a fresh core.
-                let Some(path) = next else { return Ok(()) };
-                let (a, rx) = dl_core::safety::Approvals::new();
-                cfg.approvals = Some(a);
-                cfg.resume = Some(path);
-                approvals_rx = rx;
-            }
+            let opts = dl_tui::shell::ShellOpts { model, provider: name, base_dir, paths, balance: Some(brx), launch_dir, sessions_dir, resume };
+            dl_tui::run_projects(engine, events, opts).await
         }
     }
 }

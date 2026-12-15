@@ -64,7 +64,7 @@ fn tool_ok(e: &EngineEvent, agent: &str, needle: &str) -> bool {
 async fn project_lifecycle() {
     let dir = std::env::temp_dir().join(format!("dl-engine-{}", dl_core::log::new_id()));
     let (eng, mut rx) = start(&dir);
-    assert!(matches!(wait_for(&mut rx, "initial snapshot", |e| matches!(e, EngineEvent::Changed(_))).await, EngineEvent::Changed(s) if s.projects.is_empty()));
+    assert!(matches!(wait_for(&mut rx, "initial snapshot", |e| matches!(e, EngineEvent::Changed(_))).await, EngineEvent::Changed(s) if s.projects.iter().all(|p| p.id == dl_engine::SESSIONS)));
     eng.set_paused(false);
     let task = r#"call-tool team {"action":"spawn","name":"w1","task":"call-tool message {\"to\":\"primary\",\"text\":\"done w1\"}"}"#;
     let id = eng.create_project("Demo Project", dir.join("projects").join("demo"), task).await.unwrap();
@@ -127,8 +127,9 @@ async fn project_lifecycle() {
         EngineEvent::Changed(s) => s,
         _ => unreachable!(),
     };
-    assert_eq!(snap.projects.len(), 1);
-    let agents: Vec<(String, bool)> = snap.projects[0].agents.iter().map(|a| (a.name.clone(), a.dismissed)).collect();
+    let snap: Vec<_> = snap.projects.into_iter().filter(|p| p.id != dl_engine::SESSIONS).collect();
+    assert_eq!(snap.len(), 1);
+    let agents: Vec<(String, bool)> = snap[0].agents.iter().map(|a| (a.name.clone(), a.dismissed)).collect();
     assert_eq!(agents, vec![("primary".to_string(), false), ("w1".to_string(), true)]);
     assert!(eng2.is_paused());
     wait_for(&mut rx2, "primary history", |e| matches!(e, EngineEvent::Core(k, Event::History(h)) if k.agent == PRIMARY && !h.is_empty())).await;
@@ -187,6 +188,37 @@ async fn spawn_with_folder_and_model() {
     let w1 = saved[0].agents.iter().find(|a| a.name == "w1").unwrap();
     assert_eq!(w1.model.as_deref(), Some("deepseek-flash"));
     assert!(w1.folder.as_ref().unwrap().ends_with("w1"));
+    eng.shutdown();
+    wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn standalone_sessions() {
+    let dir = std::env::temp_dir().join(format!("dl-engine-{}", dl_core::log::new_id()));
+    let (eng, mut rx) = start(&dir);
+    eng.set_paused(false);
+    let id = eng.create_project("P", dir.join("p"), "hello").await.unwrap();
+    wait_for(&mut rx, "primary replies", |e| matches!(e, EngineEvent::Core(k, Event::AssistantDone { .. }) if k.agent == PRIMARY)).await;
+    // A session in some folder: no team tools, nothing relayed to the project.
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let s = eng.start_session(work.clone(), None).await.unwrap();
+    assert_eq!(s.project, dl_engine::SESSIONS);
+    eng.owner_input(&s, r#"call-tool team {"action":"list"}"#.into(), vec![]);
+    wait_for(&mut rx, "no team tool", |e| matches!(e, EngineEvent::Core(k, Event::ToolFinished { is_error: true, .. }) if *k == s)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut relayed = false;
+    while let Ok(e) = rx.try_recv() {
+        relayed |= matches!(e, EngineEvent::Core(k, Event::UserMessage { .. }) if k.project == id);
+    }
+    assert!(!relayed, "session input is not relayed to projects");
+    // Sessions are never saved as projects; a second session gets its own name.
+    assert_eq!(Store::new(dir.join("ws")).load_projects().len(), 1);
+    let s2 = eng.start_session(work.clone(), None).await.unwrap();
+    assert_ne!(s, s2);
+    eng.close_session(&s2);
+    wait_for(&mut rx, "closed", |e| matches!(e, EngineEvent::Core(k, Event::Exited) if *k == s2)).await;
     eng.shutdown();
     wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
     let _ = std::fs::remove_dir_all(&dir);

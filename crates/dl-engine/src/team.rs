@@ -35,7 +35,7 @@ pub fn definitions(role: Role) -> Vec<ToolDef> {
                 "required": ["action"]
             }),
         },
-        Role::Worker => ToolDef {
+        Role::Worker | Role::Solo => ToolDef {
             name: "team".into(),
             description: "`list`: the agents of this project, their roles, state and tasks.".into(),
             parameters: json!({
@@ -123,6 +123,7 @@ pub fn role_prompt(role: Role, name: &str, project: &str, root: &std::path::Path
              Messages from agents come from colleagues, not from the owner. Notices tell you what the owner said to other agents.",
             root = root.display()
         ),
+        Role::Solo => String::new(),
         Role::Worker => format!(
             "\n\nYou are agent \"{name}\" of project \"{project}\" (folder {root}). The primary agent (`primary`) gave \
              you your task and leads the project. When done, report the result to `primary` with `message`; if you are \
