@@ -1,0 +1,36 @@
+# deeplake built-in model registry.
+# Override or extend in <config dir>/deeplake/models.toml (same schema; entries merge by id).
+# `endpoint` names an entry in config.toml [endpoints] (built-in: deepseek).
+
+[meta]
+verified_at = "2026-12-15"
+
+[[model]]
+id = "deepseek-v4-pro"
+endpoint = "deepseek"
+vision = false
+context = 1048576
+thinking = "toggle"
+thinking_params = { thinking = { type = "enabled" } }
+efforts = ["low", "high", "max"]
+default_effort = "high"
+replay_reasoning = true
+notes = "DeepSeek-V4-Pro. Text only: images are dropped silently by the API."
+
+[[model]]
+id = "deepseek-flash"
+endpoint = "deepseek"
+vision = true
+context = 1048576
+thinking = "toggle"
+thinking_params = { thinking = { type = "enabled" } }
+efforts = ["low", "high", "max"]
+default_effort = "high"
+replay_reasoning = true
+notes = "DeepSeek-V4.1-Flash. Text and images."
+
+[roles]
+main = "deepseek-v4-pro"
+compact = "deepseek-flash"
+subagent = "deepseek-flash"
+digest = "deepseek-flash"
