@@ -223,3 +223,22 @@ async fn standalone_sessions() {
     wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn primary_asks_the_owner_workers_cannot() {
+    let dir = std::env::temp_dir().join(format!("dl-engine-ask-{}", dl_core::log::new_id()));
+    let (eng, mut rx) = start(&dir);
+    eng.set_paused(false);
+    let ask = r#"call-tool ask {\"questions\":[{\"question\":\"Which?\",\"type\":\"confirm\"}]}"#;
+    let task = format!(r#"call-tool team {{"action":"spawn","name":"w1","task":"{ask}"}}"#);
+    let id = eng.create_project("Ask", dir.join("projects").join("ask"), &task).await.unwrap();
+    // The worker has no `ask` tool.
+    wait_for(&mut rx, "worker ask fails", |e| matches!(e, EngineEvent::Core(k, Event::ToolFinished { is_error: true, .. }) if k.agent == "w1")).await;
+    let primary = AgentKey::new(&id, PRIMARY);
+    eng.owner_input(&primary, r#"call-tool ask {"questions":[{"header":"Fit","question":"Which fit?","type":"single","options":["Snug","Loose"]}]}"#.into(), vec![]);
+    let EngineEvent::Question(k, req) = wait_for(&mut rx, "question", |e| matches!(e, EngineEvent::Question(..))).await else { unreachable!() };
+    assert_eq!((k.agent.as_str(), req.agent.as_str()), (PRIMARY, PRIMARY));
+    req.respond.send(vec![dl_core::ask::Answer { value: dl_core::ask::Reply::Chosen(vec!["Loose".into()]), note: String::new() }]).unwrap();
+    wait_for(&mut rx, "answer reaches the primary", |e| tool_ok(e, PRIMARY, "q1 Fit: \"Loose\"")).await;
+    eng.shutdown();
+}

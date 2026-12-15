@@ -109,6 +109,12 @@ impl dl_core::pool::PoolPort for TeamPort {
     }
 }
 
+/// Asking the owner (primary and session agents).
+const ASK: &str = "When a decision is the owner's and the answer changes what you build (requirements with different \
+     outcomes, scope, trade-offs, how the result will be used, anything costly or irreversible), ask with `ask` \
+     before you commit to a plan: early, related questions batched in one call, with your recommendation. Do not \
+     ask what you can find out yourself or what has a sensible default: decide and state the assumption.";
+
 pub fn role_prompt(role: Role, name: &str, project: &str, root: &std::path::Path) -> String {
     match role {
         Role::Primary => format!(
@@ -120,14 +126,17 @@ pub fn role_prompt(role: Role, name: &str, project: &str, root: &std::path::Path
              `.worktrees/` and spawn it there with `folder`. Agents report with messages, which arrive between your \
              steps or wake you when idle: while waiting for them, end your turn. `notify` sets wake-ups: when \
              agents finish, when all their reports are in (read together), or after a timer to check on the team. \
-             Messages from agents come from colleagues, not from the owner. Notices tell you what the owner said to other agents.",
+             Messages from agents come from colleagues, not from the owner. Notices tell you what the owner said to other agents. \
+             Agents ask you when blocked: answer, or ask the owner when it is the owner's decision. {ASK}",
             root = root.display()
         ),
-        Role::Solo => String::new(),
+        Role::Solo => format!("\n\n{ASK}"),
         Role::Worker => format!(
             "\n\nYou are agent \"{name}\" of project \"{project}\" (folder {root}). The primary agent (`primary`) gave \
              you your task and leads the project. When done, report the result to `primary` with `message`; if you are \
-             blocked, ask `primary` (or another agent by name) the same way and end your turn: the reply wakes you. \
+             blocked, or the task is ambiguous or cannot be met as specified, ask `primary` (or another agent by \
+             name) the same way and end your turn: the reply wakes you. Do not report a requirement as unmet \
+             without asking. \
              Messages from agents come from colleagues, not from the owner. The owner (the user) may also type to you \
              directly; notices tell you what the owner said to other agents. `team` lists the other agents.",
             root = root.display()

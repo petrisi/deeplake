@@ -33,11 +33,18 @@ keep running in the background while another one is shown. State is saved; deepl
 | Enter / Esc | open / back |
 | F5 / F6 | projects / agents of this project (in a session: the session list) |
 | F7 / F8 | previous / next agent (or running session) |
-| F9 | next agent waiting for an approval |
+| F9 | next agent waiting for you (approval or question) |
 | F10 | pause / resume all agents (running steps finish) |
 
 Approvals: `y` once, `a` always for this agent (or session), `p` always for this project, `n`
 deny, `d` deny with a note.
+
+Questions: primary and session agents ask with the `ask` tool (up to 4 questions per form: single
+or multiple choice, yes/no, text, number); the agent waits for the answers. Workers ask their
+primary. In the form: ↑↓ move, Enter choose, Space toggle (multiple choice), 1-9 pick an option,
+Tab / Shift+Tab switch questions; every question also offers Other (your own answer), a note,
+and skip (the agent decides). The agent's recommendation is marked ★. The last page reviews the
+answers; Enter sends them. Waiting agents show `? question` in the lists.
 
 ## Quick start
 

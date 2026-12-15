@@ -162,6 +162,10 @@ pub struct App {
     approval_shown: Option<Instant>,
     /// Typing a note for "deny with note".
     approval_note: Option<String>,
+    /// `ask` forms waiting for the owner; `form` shows the front one.
+    questions: std::collections::VecDeque<dl_core::ask::QuestionRequest>,
+    form: Option<crate::askform::Form>,
+    form_shown: Option<Instant>,
     /// A shell-level slash command typed here (project mode), for the shell to run.
     pub shell_cmd: Option<String>,
     /// A standalone session: no project-wide approval choice.
@@ -254,6 +258,9 @@ impl App {
             approvals: Default::default(),
             approval_shown: None,
             approval_note: None,
+            questions: Default::default(),
+            form: None,
+            form_shown: None,
             shell_cmd: None,
             solo: false,
         }
@@ -273,6 +280,40 @@ impl App {
 
     pub fn pending_approvals(&self) -> usize {
         self.approvals.len()
+    }
+
+    pub fn pending_questions(&self) -> usize {
+        self.questions.len()
+    }
+
+    pub fn push_question(&mut self, req: dl_core::ask::QuestionRequest) {
+        self.questions.push_back(req);
+        self.open_form();
+    }
+
+    /// Show the front form, dropping forms whose agent stopped waiting.
+    fn open_form(&mut self) {
+        while self.questions.front().is_some_and(|q| q.respond.is_closed()) {
+            self.questions.pop_front();
+            self.form = None;
+            self.items.push(Item::Notice("? question withdrawn (the agent stopped waiting)".into()));
+        }
+        if self.form.is_none() {
+            if let Some(q) = self.questions.front() {
+                self.form = Some(crate::askform::Form::new(q.agent.clone(), q.questions.clone()));
+                self.form_shown = Some(Instant::now());
+            }
+        }
+    }
+
+    fn answer_form(&mut self, answers: Vec<dl_core::ask::Answer>) {
+        if let Some(req) = self.questions.pop_front() {
+            let text = dl_core::ask::format(&req.questions, &answers);
+            self.items.push(Item::Notice(format!("? {}", text.replacen("Owner's answers:", "your answers:", 1))));
+            let _ = req.respond.send(answers);
+        }
+        self.form = None;
+        self.open_form();
     }
 
     fn in_project(&self) -> bool {
@@ -306,6 +347,10 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        if self.questions.front().is_some_and(|q| q.respond.is_closed()) {
+            self.form = None;
+            self.open_form();
+        }
         if let Some(t) = self.quit_armed {
             if t.elapsed().as_secs() >= 2 {
                 self.quit_armed = None;
@@ -637,6 +682,16 @@ impl App {
                 KeyCode::Char('d') | KeyCode::Char('D') => self.approval_note = Some(String::new()),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.answer_approval(Decision::Deny),
                 _ => {}
+            }
+            return;
+        }
+        // An `ask` form takes the keys while it is open.
+        if let Some(form) = self.form.as_mut() {
+            if self.form_shown.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(600)) {
+                return;
+            }
+            if let Some(crate::askform::Outcome::Submit(a)) = form.on_key(k) {
+                self.answer_form(a);
             }
             return;
         }
@@ -1079,7 +1134,7 @@ impl App {
                  is added to the agent's context. Learnings: /learnings to review facts proposed from session digests. Sessions: /sessions to browse, switch or reuse earlier work. Images: @path in a message, drag a file in, or Alt+V / /paste from the clipboard (/detach clears). \
                  Jobs: F3 view · /jobs · /jobs cancel N. Commands: /model [id] · /compact [focus] · /clear · /quit. \
                  Projects: F5 projects · F6 agents (in Sessions: the session list) · F7/F8 previous/next agent or session · \
-                 F9 next waiting for approval · F10 pause/resume all · /projects · /pool · /sessions · /new (session in the \
+                 F9 next waiting for you (approval or question) · F10 pause/resume all · /projects · /pool · /sessions · /new (session in the \
                  launch folder) · /close (end this session) · /project new|rename|delete · /agent <name> · /pause · /resume"
                     .into(),
             )),
@@ -1105,6 +1160,12 @@ impl App {
             Some(r) => 5 + r.reason.lines().count().clamp(1, 15) as u16,
         };
         let input_h = (ed_lines.len().clamp(1, 8) + 2) as u16;
+        // An approval is shown first; the form waits behind it.
+        let form_lines = match (&self.form, approval_h) {
+            (Some(fm), 0) => fm.lines(area.width.saturating_sub(2) as usize, self.questions.len().saturating_sub(1)),
+            _ => vec![],
+        };
+        let approval_h = if form_lines.is_empty() { approval_h } else { (form_lines.len() as u16 + 2).min(area.height / 2 + 4) };
 
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -1140,7 +1201,10 @@ impl App {
         self.draw_input(f, rows[2], &ed_lines, cursor);
         self.draw_status(f, rows[3]);
         if approval_h > 0 {
-            self.draw_approval(f, rows[4]);
+            match (&self.form, self.approvals.is_empty()) {
+                (Some(fm), true) => fm.draw(f, rows[4], self.questions.len().saturating_sub(1)),
+                _ => self.draw_approval(f, rows[4]),
+            }
         }
     }
 
@@ -2011,6 +2075,33 @@ mod tests {
         let red = (0..buf.area.height).flat_map(|y| (0..buf.area.width).map(move |x| (x, y))).any(|(x, y)| matches!(buf[(x, y)].fg, Color::Rgb(r, g, _) if r > 180 && g < 80));
         assert!(red, "expected red image cells");
         let _ = std::fs::remove_file(img);
+    }
+
+    #[test]
+    fn ask_form_renders_answers_and_withdraws() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "deepseek-flash".into(), "mock".into());
+        let qs = dl_core::ask::parse(r#"{"questions":[{"header":"Fixture","question":"Should the fixture come off the pack?","type":"single","options":[{"label":"Removable","description":"split plates"},"Permanent"],"recommended":"Removable","why":"reusable for the next pack"}]}"#).unwrap();
+        let (rtx, mut rrx) = tokio::sync::oneshot::channel();
+        app.push_question(dl_core::ask::QuestionRequest { agent: "primary".into(), questions: qs.clone(), respond: rtx });
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let sc = screen(&term);
+        assert!(sc.contains("primary asks 1 question") && sc.contains("★ recommended") && sc.contains("Other:") && sc.contains("skip"), "{sc}");
+        type_str(&mut app, "x"); // within the guard period: ignored
+        assert!(app.editor.is_empty());
+        app.form_shown = Some(Instant::now() - std::time::Duration::from_secs(1));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // the recommended option
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // review: send
+        let a = rrx.try_recv().unwrap();
+        assert_eq!(a[0].value, dl_core::ask::Reply::Chosen(vec!["Removable".into()]));
+        assert!(app.form.is_none() && app.pending_questions() == 0);
+        // A form whose agent stopped waiting goes away.
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        app.push_question(dl_core::ask::QuestionRequest { agent: "primary".into(), questions: qs, respond: rtx });
+        drop(rrx);
+        app.on_tick();
+        assert!(app.form.is_none() && app.pending_questions() == 0);
     }
 
     #[test]

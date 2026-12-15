@@ -1,6 +1,7 @@
 //! deeplake core: session log, context projection, agent turn loop with queue and cancellation.
 //! The core never depends on the UI: it takes `Command`s and emits `Event`s.
 
+pub mod ask;
 pub mod compact;
 pub mod digest;
 pub mod embeddings;
@@ -1376,7 +1377,17 @@ impl Agent {
         if let Some(p) = &self.cfg.pool {
             defs.extend(p.definitions());
         }
+        if self.ask_port().is_some() {
+            defs.push(ask::definition());
+        }
         defs
+    }
+
+    /// The `ask` tool, when a UI takes questions (not for subagents).
+    fn ask_port(&self) -> Option<Arc<dyn pool::PoolPort>> {
+        let tx = self.cfg.approvals.as_ref()?.questions()?;
+        let agent = self.cfg.metadata.get("agent_name").and_then(|v| v.as_str()).unwrap_or("the agent").to_string();
+        Some(Arc::new(ask::AskPort { tx, agent }))
     }
 
     fn emit_skills(&self) {
@@ -1774,7 +1785,8 @@ impl Agent {
                 self.run_skill_call(call);
                 continue;
             }
-            if let Some(p) = self.cfg.pool.clone().filter(|p| p.handles(&call.name)) {
+            let port = if call.name == "ask" { self.ask_port() } else { self.cfg.pool.clone().filter(|p| p.handles(&call.name)) };
+            if let Some(p) = port {
                 if !self.run_pool_call(p, call).await {
                     self.pause_queue_after_cancel();
                     return false;
@@ -2020,7 +2032,7 @@ impl Agent {
                 shared_embedder: self.embedder().map(embeddings::Shared),
                 mcp_pool: self.mcp_pool.clone(),
                 safety: self.cfg.safety.clone(),
-                approvals: self.cfg.approvals.clone(),
+                approvals: self.cfg.approvals.clone().map(|a| a.without_questions()),
                 pool: None,
                 metadata,
             };
@@ -2683,6 +2695,35 @@ mod tests {
         h.commands.send(Command::Submit("apply it".into())).unwrap();
         let evs = collect_until_idle(&mut h, 0).await;
         assert!(hints(&evs).is_empty(), "no hint for a short follow-up");
+    }
+
+    #[tokio::test]
+    async fn ask_waits_for_the_owner_and_returns_answers() {
+        let (ap, _arx) = safety::Approvals::new();
+        let (ap, mut qrx) = ap.with_questions();
+        let mut c = cfg();
+        c.approvals = Some(ap);
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let mut h = spawn(p, c);
+        h.commands.send(Command::Submit(r#"call-tool ask {"questions":[{"header":"Fit","question":"Which fit?","type":"single","options":["Snug","Loose"],"recommended":"Snug"}]}"#.into())).unwrap();
+        let req = tokio::time::timeout(Duration::from_secs(10), qrx.recv()).await.unwrap().unwrap();
+        assert_eq!((req.agent.as_str(), req.questions[0].header.as_str()), ("the agent", "Fit"));
+        req.respond.send(vec![ask::Answer { value: ask::Reply::Chosen(vec!["Snug".into()]), note: String::new() }]).unwrap();
+        let evs = collect_until_idle(&mut h, 1).await;
+        let out = evs.iter().find_map(|e| if let Event::ToolFinished { output, .. } = e { Some(output.clone()) } else { None }).unwrap();
+        assert!(out.contains("q1 Fit: \"Snug\" (your recommendation)"), "{out}");
+        // A dropped form (UI gone) answers "not answered".
+        h.commands.send(Command::Submit(r#"call-tool ask {"questions":[{"question":"Name?","type":"text"}]}"#.into())).unwrap();
+        drop(tokio::time::timeout(Duration::from_secs(10), qrx.recv()).await.unwrap().unwrap());
+        let evs = collect_until_idle(&mut h, 0).await;
+        assert!(evs.iter().any(|e| matches!(e, Event::ToolFinished { output, .. } if output == ask::UNANSWERED)));
+    }
+
+    #[test]
+    fn subagents_have_no_ask_tool() {
+        let (ap, _arx) = safety::Approvals::new();
+        let (ap, _qrx) = ap.with_questions();
+        assert!(ap.questions().is_some() && ap.without_questions().questions().is_none());
     }
 
     #[tokio::test]

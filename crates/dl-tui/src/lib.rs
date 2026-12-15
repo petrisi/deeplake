@@ -1,6 +1,7 @@
 //! deeplake terminal UI.
 
 mod app;
+mod askform;
 mod editor;
 mod markdown;
 mod paste;

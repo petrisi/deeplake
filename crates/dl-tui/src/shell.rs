@@ -187,7 +187,7 @@ impl Shell {
 
     pub fn on_engine(&mut self, ev: EngineEvent) {
         match ev {
-            EngineEvent::Core(k, _) | EngineEvent::Approval(k, _) if self.deleted.contains(&k.project) => {}
+            EngineEvent::Core(k, _) | EngineEvent::Approval(k, _) | EngineEvent::Question(k, _) if self.deleted.contains(&k.project) => {}
             EngineEvent::Core(k, ev) => {
                 if matches!(ev, dl_core::Event::AssistantDone { .. }) && self.screen != Screen::Agent(k.clone()) {
                     self.unseen.insert(k.clone());
@@ -200,6 +200,14 @@ impl Shell {
                     self.say(format!("⚠ {} in {p} is waiting for your approval — F9 to go there", k.agent));
                 }
                 self.view(&k).push_approval(req);
+            }
+            EngineEvent::Question(k, req) => {
+                if self.screen != Screen::Agent(k.clone()) {
+                    let p = self.project_name(&k.project);
+                    let n = req.questions.len();
+                    self.say(format!("? {} in {p} asks you {n} question{} — F9 to go there", k.agent, if n == 1 { "" } else { "s" }));
+                }
+                self.view(&k).push_question(req);
             }
             EngineEvent::Changed(mut s) => {
                 self.sessions = s.projects.iter().position(|p| p.id == SESSIONS).map(|i| s.projects.remove(i));
@@ -328,8 +336,28 @@ impl Shell {
         v.into_iter().map(|a| AgentKey::new(&p.id, &a.name)).collect()
     }
 
+    /// Approvals and question forms waiting for the owner.
     fn pending(&self, k: &AgentKey) -> usize {
+        self.views.get(k).map(|v| v.pending_approvals() + v.pending_questions()).unwrap_or(0)
+    }
+
+    fn approvals_of(&self, k: &AgentKey) -> usize {
         self.views.get(k).map(|v| v.pending_approvals()).unwrap_or(0)
+    }
+
+    /// Status label for agents waiting for the owner: approvals first, then questions.
+    fn waiting_label<'a>(&self, keys: impl Iterator<Item = &'a AgentKey>) -> Option<(String, Color)> {
+        let (mut a, mut q) = (0, 0);
+        for k in keys {
+            a += self.approvals_of(k);
+            q += self.pending(k) - self.approvals_of(k);
+        }
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        match (a, q) {
+            (0, 0) => None,
+            (0, q) => Some((format!("? {q} question{}", plural(q)), WARN)),
+            (a, _) => Some((format!("⚠ {a} approval{}", plural(a)), ERR)),
+        }
     }
 
     fn open_agent(&mut self, k: AgentKey) {
@@ -390,7 +418,7 @@ impl Shell {
     }
 
     fn total_pending(&self) -> usize {
-        self.views.values().map(|v| v.pending_approvals()).sum()
+        self.views.values().map(|v| v.pending_approvals() + v.pending_questions()).sum()
     }
 
     fn toggle_pause(&mut self) {
@@ -870,10 +898,10 @@ impl Shell {
         {
             let keys = self.agents_of(SESSIONS);
             let working = keys.iter().filter(|k| self.engine.state(k).is_some_and(|s| s != AgentState::Idle)).count();
-            let pending: usize = keys.iter().map(|k| self.pending(k)).sum();
+            let waiting = self.waiting_label(keys.iter());
             let cost: f64 = keys.iter().map(|k| self.agent_usage(k).0).sum();
-            let (status, color) = if pending > 0 {
-                (format!("⚠ {pending} approval{}", if pending == 1 { "" } else { "s" }), ERR)
+            let (status, color) = if let Some(w) = waiting {
+                w
             } else if working > 0 {
                 (format!("{working} working"), ACCENT)
             } else {
@@ -900,11 +928,11 @@ impl Shell {
             let keys = self.agents_of(&p.id);
             let active = p.agents.iter().filter(|a| !a.dismissed).count();
             let working = keys.iter().filter(|k| self.engine.state(k).is_some_and(|s| s != AgentState::Idle)).count();
-            let pending: usize = keys.iter().map(|k| self.pending(k)).sum();
+            let waiting = self.waiting_label(keys.iter());
             let cost: f64 = keys.iter().map(|k| self.agent_usage(k).0).sum();
             let unseen = keys.iter().any(|k| self.unseen.contains(k));
-            let (status, color) = if pending > 0 {
-                (format!("⚠ {pending} approval{}", if pending == 1 { "" } else { "s" }), ERR)
+            let (status, color) = if let Some(w) = waiting {
+                w
             } else if working > 0 {
                 (format!("{working} working"), ACCENT)
             } else {
@@ -947,7 +975,7 @@ impl Shell {
             let (when, folder, state, color, cost, first) = match r {
                 SessionRow::Running(k, folder, log) => {
                     let s = self.engine.state(k).unwrap_or(AgentState::Idle);
-                    let (l, c) = if self.pending(k) > 0 { ("⚠ approval", ERR) } else { state_label(&s) };
+                    let (l, c) = if self.approvals_of(k) > 0 { ("⚠ approval", ERR) } else if self.pending(k) > 0 { ("? question", WARN) } else { state_label(&s) };
                     let h = log.as_ref().and_then(|p| self.history.iter().find(|h| &h.path == p));
                     (
                         format!("● running ({})", k.agent),
@@ -1004,7 +1032,7 @@ impl Shell {
             let (st, color) = if a.dismissed {
                 ("dismissed".to_string(), DIM)
             } else if pending > 0 {
-                (format!("⚠ approval"), ERR)
+                self.waiting_label(std::iter::once(k)).unwrap_or((String::new(), ERR))
             } else {
                 let s = self.engine.state(k).unwrap_or(AgentState::Idle);
                 let (l, c) = state_label(&s);
@@ -1087,7 +1115,14 @@ impl Shell {
             }
         }
         if pending > 0 {
-            lines.push(Line::styled(format!("{pending} approval{} waiting for you.", if pending == 1 { " is" } else { "s are" }), Style::default().fg(ERR)));
+            let a: usize = self.views.values().map(|v| v.pending_approvals()).sum();
+            let q = pending - a;
+            if a > 0 {
+                lines.push(Line::styled(format!("{a} approval{} waiting for you.", if a == 1 { " is" } else { "s are" }), Style::default().fg(ERR)));
+            }
+            if q > 0 {
+                lines.push(Line::styled(format!("{q} question form{} waiting for you (the agent is told it was not answered).", if q == 1 { " is" } else { "s are" }), Style::default().fg(WARN)));
+            }
         }
         lines.push(Line::raw(""));
         lines.push(Line::raw("Quit anyway? Running steps finish first; work continues on the next start."));

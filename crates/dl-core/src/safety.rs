@@ -1518,6 +1518,8 @@ pub struct Approvals {
     project: AllowSet,
     /// Unanswered requests resolve to Deny after this; `None` waits indefinitely.
     timeout: Option<std::time::Duration>,
+    /// Where `ask` questions go; `None`: the agent has no `ask` tool.
+    questions: Option<tokio::sync::mpsc::UnboundedSender<crate::ask::QuestionRequest>>,
 }
 
 impl std::fmt::Debug for Approvals {
@@ -1529,7 +1531,7 @@ impl std::fmt::Debug for Approvals {
 impl Approvals {
     pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<ApprovalRequest>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (Self { tx, session: Default::default(), project: Default::default(), timeout: Some(std::time::Duration::from_secs(300)) }, rx)
+        (Self { tx, session: Default::default(), project: Default::default(), timeout: Some(std::time::Duration::from_secs(300)), questions: None }, rx)
     }
 
     /// Share a project-wide allow-set and set the answer timeout (`None`: wait indefinitely).
@@ -1537,6 +1539,22 @@ impl Approvals {
         self.project = project;
         self.timeout = timeout;
         self
+    }
+
+    /// Give the agent the `ask` tool; questions arrive on the returned receiver.
+    pub fn with_questions(mut self) -> (Self, tokio::sync::mpsc::UnboundedReceiver<crate::ask::QuestionRequest>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.questions = Some(tx);
+        (self, rx)
+    }
+
+    pub fn without_questions(mut self) -> Self {
+        self.questions = None;
+        self
+    }
+
+    pub fn questions(&self) -> Option<tokio::sync::mpsc::UnboundedSender<crate::ask::QuestionRequest>> {
+        self.questions.clone()
     }
 
     pub fn allowed_for_session(&self, key: &str) -> bool {

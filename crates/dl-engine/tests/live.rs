@@ -16,6 +16,11 @@ fn provider() -> Arc<dyn dl_provider::Provider> {
 }
 
 fn live_factory(model: &str, sessions: &std::path::Path) -> dl_engine::ConfigFactory {
+    live_factory_mode(model, sessions, dl_core::safety::Mode::Standard)
+}
+
+/// `Strict` also asks before package installs (the test answers approvals itself).
+fn live_factory_mode(model: &str, sessions: &std::path::Path, mode: dl_core::safety::Mode) -> dl_engine::ConfigFactory {
     let (m, sessions) = (model.to_string(), sessions.to_path_buf());
     Arc::new(move |_s: &dl_engine::AgentSpec| CoreConfig {
         model: m.clone(),
@@ -38,7 +43,7 @@ fn live_factory(model: &str, sessions: &std::path::Path) -> dl_engine::ConfigFac
         role_prompt: None,
         shared_embedder: None,
         mcp_pool: None,
-        safety: Some(dl_core::safety::SafetyConfig { mode: dl_core::safety::Mode::Standard, allow: vec![], confirm: vec![] }),
+        safety: Some(dl_core::safety::SafetyConfig { mode, allow: vec![], confirm: vec![] }),
         approvals: None,
         pool: None,
         metadata: Default::default(),
@@ -226,4 +231,60 @@ async fn live_code_team_with_worktrees() {
     assert_eq!(worktrees.lines().count(), 1, "worktrees removed");
     assert!(!local_email.contains("localhost"), "no invented identity");
     eng.shutdown();
+}
+
+/// Given an ambiguous brief, does the primary ask the owner with `ask` before spawning? Answers
+/// with the recommendation (or the first option) and stops at the first spawn.
+#[tokio::test]
+#[ignore]
+async fn live_primary_asks_before_spawning() {
+    let model = std::env::var("DL_LIVE_MODEL").unwrap_or_else(|_| "deepseek-v4-pro".into());
+    let dir = std::env::temp_dir().join(format!("dl-live-ask-{}", dl_core::log::new_id()));
+    // Strict: an agent that tries to install software (it did: winget) gets an approval, denied below.
+    let factory = live_factory_mode(&model, &dir.join("sessions"), dl_core::safety::Mode::Strict);
+    let (eng, mut rx) = dl_engine::start(provider(), factory, Store::new(dir.join("ws")));
+    eng.set_paused(false);
+    let task = "Design a 3D-printable holder for my battery cells for spot welding and write welding instructions \
+                with diagrams. Divide the work between agents as you see fit.";
+    eng.create_project("Holder", dir.join("holder"), task).await.unwrap();
+    let (mut asked, mut spawned_first) = (0, false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(400);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(240), rx.recv()).await else { break };
+        match e {
+            EngineEvent::Question(_, req) => {
+                asked += 1;
+                let mut answers = vec![];
+                for q in &req.questions {
+                    eprintln!("[ask] {} ({:?}) {} options={:?} recommended={:?} why={}", q.id, q.kind, q.question, q.options.iter().map(|o| &o.label).collect::<Vec<_>>(), q.recommended, q.why);
+                    use dl_core::ask::{Kind, Reply};
+                    let value = match q.kind {
+                        Kind::Single | Kind::Confirm => Reply::Chosen(vec![q.recommended.first().cloned().unwrap_or_else(|| q.options[0].label.clone())]),
+                        Kind::Multi => Reply::Chosen(if q.recommended.is_empty() { vec![q.options[0].label.clone()] } else { q.recommended.clone() }),
+                        Kind::Text => Reply::Text(if q.default.is_empty() { "your call".into() } else { q.default.clone() }),
+                        Kind::Number => Reply::Number(q.default.parse().unwrap_or(q.min.unwrap_or(1.0))),
+                    };
+                    answers.push(dl_core::ask::Answer { value, note: String::new() });
+                }
+                let _ = req.respond.send(answers);
+            }
+            EngineEvent::Core(k, Event::ToolStarted { name, arguments, .. }) if k.agent == PRIMARY => {
+                eprintln!("[primary] {name} {}", arguments.chars().take(160).collect::<String>());
+                if name == "team" && arguments.contains("spawn") {
+                    spawned_first = asked == 0;
+                    break;
+                }
+            }
+            EngineEvent::Approval(_, r) => {
+                eprintln!("[approval] {} → deny", r.command);
+                let _ = r.respond.send(dl_core::safety::Decision::Deny);
+            }
+            _ => {}
+        }
+    }
+    eng.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(60), async { while let Some(e) = rx.recv().await { if matches!(e, EngineEvent::Stopped) { break } } }).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(asked > 0, "the primary asked the owner");
+    assert!(!spawned_first, "it asked before spawning");
 }

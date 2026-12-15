@@ -38,6 +38,8 @@ impl AgentKey {
 pub enum EngineEvent {
     Core(AgentKey, Event),
     Approval(AgentKey, ApprovalRequest),
+    /// `ask` from a primary or session agent; answer through the request.
+    Question(AgentKey, dl_core::ask::QuestionRequest),
     /// Projects or agents were added, dismissed or restored.
     Changed(Snapshot),
     Paused(bool),
@@ -884,7 +886,15 @@ impl Engine {
         let (approvals, approvals_rx) = Approvals::new();
         // A session's "always" is its own; in a project it can be shared by the team.
         let allow = if role == Role::Solo { AllowSet::default() } else { p.allow.clone() };
-        cfg.approvals = Some(approvals.with_project(allow, None));
+        let approvals = approvals.with_project(allow, None);
+        // Primaries and sessions ask the owner; workers ask their primary.
+        let (approvals, questions_rx) = if role == Role::Worker {
+            (approvals, None)
+        } else {
+            let (a, rx) = approvals.with_questions();
+            (a, Some(rx))
+        };
+        cfg.approvals = Some(approvals);
         if role != Role::Solo {
             cfg.pool = Some(Arc::new(team::TeamPort { engine: self.handle.clone(), key: key.clone(), role }));
             cfg.subagent = None;
@@ -894,7 +904,7 @@ impl Engine {
             cfg.model = m.clone();
         }
         cfg.resume = spec.resume.clone();
-        let mut prompt = if role == Role::Solo { String::new() } else { team::role_prompt(role, name, &spec.project_name, &spec.root) };
+        let mut prompt = team::role_prompt(role, name, &spec.project_name, &spec.root);
         if spec.folder != spec.root && role != Role::Solo {
             prompt.push_str(&format!(" Your working folder is {}: your shell starts there and relative paths resolve there.", spec.folder.display()));
         }
@@ -918,7 +928,7 @@ impl Engine {
         if let Some(p) = self.projects.get_mut(project) {
             p.live.insert(name.into(), live);
         }
-        tokio::spawn(forward(key, core, approvals_rx, self.events.clone(), self.handle.clone()));
+        tokio::spawn(forward(key, core, approvals_rx, questions_rx, self.events.clone(), self.handle.clone()));
     }
 }
 
@@ -927,10 +937,14 @@ async fn forward(
     key: AgentKey,
     mut core: dl_core::CoreHandle,
     mut approvals: mpsc::UnboundedReceiver<ApprovalRequest>,
+    questions: Option<mpsc::UnboundedReceiver<dl_core::ask::QuestionRequest>>,
     events: mpsc::UnboundedSender<EngineEvent>,
     engine: EngineHandle,
 ) {
     let mut approvals_open = true;
+    let mut questions_open = questions.is_some();
+    let (_qtx, idle_q) = mpsc::unbounded_channel();
+    let mut questions = questions.unwrap_or(idle_q);
     let (mut text, mut last, mut busy) = (String::new(), String::new(), false);
     loop {
         tokio::select! {
@@ -971,6 +985,10 @@ async fn forward(
             r = approvals.recv(), if approvals_open => match r {
                 Some(r) => { let _ = events.send(EngineEvent::Approval(key.clone(), r)); }
                 None => approvals_open = false,
+            },
+            q = questions.recv(), if questions_open => match q {
+                Some(q) => { let _ = events.send(EngineEvent::Question(key.clone(), q)); }
+                None => questions_open = false,
             },
         }
     }
