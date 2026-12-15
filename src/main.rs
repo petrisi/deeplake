@@ -128,6 +128,13 @@ impl Settings {
         }
         Ok(dl_provider::router::Router::new(eps, "deepseek"))
     }
+
+    /// Client for account calls (balance) on the `deepseek` endpoint.
+    fn balance_client(&self) -> Option<OpenAiProvider> {
+        let e = config::endpoints(&self.cfg).remove("deepseek")?;
+        let key = std::env::var(e.api_key_env.as_deref()?).ok()?;
+        OpenAiProvider::new("deepseek", e.url, key).ok()
+    }
 }
 
 /// Subagents that may run at once: the slots of the subagent model's endpoint. The parent waits
@@ -286,6 +293,9 @@ async fn real_main() -> anyhow::Result<()> {
                 "web:      {}",
                 if std::env::var(webcmd::KEY_VAR).is_ok_and(|k| !k.trim().is_empty()) { format!("{} set (deeplake web …)", webcmd::KEY_VAR) } else { format!("{} not set (web search unavailable)", webcmd::KEY_VAR) }
             );
+            if let Some(c) = s.balance_client() {
+                println!("balance:  {}", c.balance().await.unwrap_or_else(|e| format!("unavailable ({e})")));
+            }
             if probe {
                 doctor::probe(Arc::new(p), models, 1).await
             } else {
@@ -357,10 +367,24 @@ async fn real_main() -> anyhow::Result<()> {
                 let sync = historycmd::sync_enabled(&s.cfg, &p);
                 dl_tui::MemPaths { sessions: d, knowledge: p.knowledge, sync }
             });
+            // Balance on the top bar, refreshed every 5 minutes.
+            let (btx, brx) = tokio::sync::watch::channel(None);
+            if !cli.mock {
+                if let Some(c) = s.balance_client() {
+                    tokio::spawn(async move {
+                        loop {
+                            if let Ok(b) = c.balance().await {
+                                let _ = btx.send(Some(b));
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                        }
+                    });
+                }
+            }
             let cfg = Arc::new(s.cfg);
             let factory = project_factory(cfg, model.clone(), effort, cli.mock, sessions_dir);
             let (engine, events) = dl_engine::start(provider, factory, store);
-            dl_tui::run_projects(engine, events, dl_tui::shell::ShellOpts { model, provider: name, base_dir, paths }).await
+            dl_tui::run_projects(engine, events, dl_tui::shell::ShellOpts { model, provider: name, base_dir, paths, balance: Some(brx) }).await
         }
         None => {
             // Each endpoint caps its own in-flight requests (its slots), shared by the agent and its subagents.

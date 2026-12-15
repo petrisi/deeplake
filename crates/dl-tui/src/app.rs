@@ -104,6 +104,8 @@ pub struct App {
     session: String,
     usage_last: Usage,
     usage_total: Usage,
+    /// Session cost, USD.
+    cost: f64,
     show_reasoning: bool,
     side_visible: bool,
     /// The user closed the side pane; don't auto-open it again until they reopen it.
@@ -198,6 +200,7 @@ impl App {
             session: String::new(),
             usage_last: Usage::default(),
             usage_total: Usage::default(),
+            cost: 0.0,
             show_reasoning: true,
             side_visible: false,
             side_user_closed: false,
@@ -240,6 +243,10 @@ impl App {
 
     pub fn usage_total(&self) -> &Usage {
         &self.usage_total
+    }
+
+    pub fn cost(&self) -> f64 {
+        self.cost
     }
 
     pub fn context(&self) -> (u64, u64) {
@@ -387,9 +394,10 @@ impl App {
                     self.editor.set_text(&format!("{t}\n{cur}"));
                 }
             }
-            Event::Usage { last, total } => {
+            Event::Usage { last, total, cost } => {
                 self.usage_last = last;
                 self.usage_total = total;
+                self.cost = cost;
             }
             Event::Context { used, limit } => {
                 self.ctx_used = used;
@@ -1648,6 +1656,7 @@ impl App {
             Span::styled(format!("· {} ", self.provider), Style::default().fg(DIM)),
             Span::styled(format!(" {state} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
             ctx,
+            price_tag(),
             Span::styled(
                 if self.skills_loaded.is_empty() {
                     String::new()
@@ -1668,7 +1677,7 @@ impl App {
         // name, model, provider, state, context meter
         let essential: usize = left.iter().take(5).map(|s| s.content.chars().count()).sum::<usize>() + 1;
         let avail = (area.width as usize).saturating_sub(essential);
-        let tokens = format!("in {} (cached {}) · out {}", fmt_k(u.prompt_tokens), fmt_k(u.cached_tokens), fmt_k(u.completion_tokens));
+        let tokens = format!("{} · in {} (cached {}) · out {}", fmt_cost(self.cost), fmt_k(u.prompt_tokens), fmt_k(u.cached_tokens), fmt_k(u.completion_tokens));
         let jobs_only = jobs.trim_end_matches(" · ").to_string();
         let right = [
             format!("{quit_hint} {jobs}{tokens} · {} ", &self.session),
@@ -1762,6 +1771,23 @@ fn summarize_args(args: &str) -> String {
             .unwrap_or_else(|| args.to_string()),
         Err(_) => args.to_string(),
     }
+}
+
+/// " ▲ peak " or " ▼ off-peak −50% ", from the registry's pricing (empty without peak hours).
+pub(crate) fn price_tag() -> Span<'static> {
+    let p = &models::registry().pricing;
+    if p.peak_hours_utc.is_empty() {
+        return Span::raw("");
+    }
+    if p.is_peak(chrono::Utc::now()) {
+        Span::styled(" ▲ peak ", Style::default().fg(WARN))
+    } else {
+        Span::styled(format!(" ▼ off-peak −{:.0}% ", (1.0 - p.offpeak_factor) * 100.0), Style::default().fg(OK))
+    }
+}
+
+pub(crate) fn fmt_cost(usd: f64) -> String {
+    if usd < 10.0 { format!("${usd:.3}") } else { format!("${usd:.2}") }
 }
 
 fn fmt_k(n: u64) -> String {

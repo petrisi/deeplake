@@ -288,7 +288,7 @@ mod tests {
         let mut msgs = vec![dl_provider::Message::user("x")];
         msgs[0].images = vec![path.to_string()];
         prepare(&mut msgs, false, true);
-        assert!(msgs[0].images.is_empty() && msgs[0].content.contains("no vision"));
+        assert!(msgs[0].images.is_empty() && msgs[0].content.contains("not shown: no description"));
         let _ = std::fs::remove_file(p);
     }
 }

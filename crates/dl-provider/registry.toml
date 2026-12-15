@@ -5,6 +5,13 @@
 [meta]
 verified_at = "2026-12-15"
 
+# USD per 1M tokens at peak; off-peak is `offpeak_factor` of it.
+# Peak: these UTC hours, Monday to Friday (Chinese public holidays are not modelled).
+[pricing]
+currency = "USD"
+offpeak_factor = 0.5
+peak_hours_utc = [[1, 4], [6, 10]]
+
 [[model]]
 id = "deepseek-v4-pro"
 endpoint = "deepseek"
@@ -16,6 +23,7 @@ efforts = ["low", "high", "max"]
 default_effort = "high"
 replay_reasoning = true
 notes = "DeepSeek-V4-Pro. Text only: images are dropped silently by the API."
+price = { hit = 0.044, miss = 1.32, output = 3.96 }
 
 [[model]]
 id = "deepseek-flash"
@@ -28,6 +36,7 @@ efforts = ["low", "high", "max"]
 default_effort = "high"
 replay_reasoning = true
 notes = "DeepSeek-V4.1-Flash. Text and images."
+price = { hit = 0.006, miss = 0.3, output = 1.2 }
 
 [roles]
 main = "deepseek-v4-pro"

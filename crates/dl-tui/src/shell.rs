@@ -1,6 +1,6 @@
 //! Project mode: projects → agent pool → agent session, over one engine.
 
-use crate::app::{ACCENT, App, DIM, ERR, OK, SPINNER, WARN};
+use crate::app::{ACCENT, App, DIM, ERR, OK, SPINNER, WARN, fmt_cost, price_tag};
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use dl_core::AgentState;
 use dl_engine::{AgentKey, EngineEvent, EngineHandle, PRIMARY, Role, Snapshot};
@@ -21,6 +21,8 @@ pub struct ShellOpts {
     /// Default base folder for new projects.
     pub base_dir: PathBuf,
     pub paths: Option<crate::MemPaths>,
+    /// Account balance text, refreshed by the caller.
+    pub balance: Option<tokio::sync::watch::Receiver<Option<String>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -683,6 +685,11 @@ impl Shell {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(format!(" ⚠ {} waiting for you · F9 ", pending - here), Style::default().fg(Color::Black).bg(ERR)));
         }
+        spans.push(Span::raw(" "));
+        spans.push(price_tag());
+        if let Some(b) = self.opts.balance.as_ref().and_then(|b| b.borrow().clone()) {
+            spans.push(Span::styled(format!(" balance {b} "), Style::default().fg(DIM)));
+        }
         let working = self.engine.busy().len();
         if working > 0 && !self.paused {
             spans.push(Span::styled(format!("  {} {working} working", SPINNER[self.tick % SPINNER.len()]), Style::default().fg(ACCENT)));
@@ -693,11 +700,15 @@ impl Shell {
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    fn agent_tokens(&self, k: &AgentKey) -> (u64, u64) {
-        self.views.get(k).map(|v| {
-            let u = v.usage_total();
-            (u.prompt_tokens + u.completion_tokens, u.cached_tokens)
-        }).unwrap_or((0, 0))
+    /// (cost USD, tokens in+out, cached share %)
+    fn agent_usage(&self, k: &AgentKey) -> (f64, u64, u64) {
+        self.views
+            .get(k)
+            .map(|v| {
+                let u = v.usage_total();
+                (v.cost(), u.prompt_tokens + u.completion_tokens, u.cached_tokens * 100 / u.prompt_tokens.max(1))
+            })
+            .unwrap_or((0.0, 0, 0))
     }
 
     fn draw_projects(&self, f: &mut Frame, area: Rect) {
@@ -709,14 +720,14 @@ impl Shell {
             lines.push(Line::raw(""));
             lines.push(Line::styled("  No projects yet. Press n to create one.", Style::default().fg(DIM)));
         } else {
-            lines.push(Line::styled(format!("  {:<28} {:>7} {:<16} {:>9}  {}", "name", "agents", "status", "tokens", "folder"), Style::default().fg(DIM)));
+            lines.push(Line::styled(format!("  {:<28} {:>7} {:<16} {:>9}  {}", "name", "agents", "status", "cost", "folder"), Style::default().fg(DIM)));
         }
         for (i, p) in self.snapshot.projects.iter().enumerate() {
             let keys = self.agents_of(&p.id);
             let active = p.agents.iter().filter(|a| !a.dismissed).count();
             let working = keys.iter().filter(|k| self.engine.state(k).is_some_and(|s| s != AgentState::Idle)).count();
             let pending: usize = keys.iter().map(|k| self.pending(k)).sum();
-            let tokens: u64 = keys.iter().map(|k| self.agent_tokens(k).0).sum();
+            let cost: f64 = keys.iter().map(|k| self.agent_usage(k).0).sum();
             let unseen = keys.iter().any(|k| self.unseen.contains(k));
             let (status, color) = if pending > 0 {
                 (format!("⚠ {pending} approval{}", if pending == 1 { "" } else { "s" }), ERR)
@@ -732,7 +743,7 @@ impl Shell {
                 Span::styled(format!("{:<28}", one_line(&p.name, 28)), style),
                 Span::styled(format!(" {active:>7} "), style),
                 Span::styled(format!("{:<16}", status), style.fg(color)),
-                Span::styled(format!(" {:>9}", fmt_tokens(tokens)), style),
+                Span::styled(format!(" {:>9}", fmt_cost(cost)), style),
                 Span::styled(if unseen { " ●" } else { "  " }, style.fg(OK)),
                 Span::styled(format!("{}", p.root.display()), style.fg(DIM)),
             ]));
@@ -754,7 +765,7 @@ impl Shell {
             .title(format!(" {} · {} ", p.name, p.root.display()));
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let mut lines = vec![Line::styled(format!("  {:<20} {:<8} {:<14} {:>9} {:>6}  {}", "agent", "role", "state", "tokens", "ctx", "task"), Style::default().fg(DIM))];
+        let mut lines = vec![Line::styled(format!("  {:<20} {:<8} {:<14} {:>8} {:>9} {:>6} {:>6}  {}", "agent", "role", "state", "cost", "tokens", "cached", "ctx", "task"), Style::default().fg(DIM))];
         for (i, k) in self.agents_of(project).iter().enumerate() {
             let a = p.agents.iter().find(|a| a.name == k.agent).unwrap();
             let sel = i == self.sel_agent;
@@ -771,7 +782,7 @@ impl Shell {
                 let spin = if s != AgentState::Idle && !self.paused { format!("{} ", SPINNER[self.tick % SPINNER.len()]) } else { String::new() };
                 (format!("{spin}{l}"), c)
             };
-            let (tok, _) = self.agent_tokens(k);
+            let (cost, tok, cached) = self.agent_usage(k);
             let ctx = self.views.get(k).map(|v| v.context()).filter(|(_, l)| *l > 0).map(|(u, l)| format!("{}%", u * 100 / l)).unwrap_or_default();
             let role = if a.role == Role::Primary { "primary" } else { "agent" };
             let unseen = if self.unseen.contains(k) { "●" } else { " " };
@@ -780,11 +791,14 @@ impl Shell {
                 Span::styled(unseen, base.fg(OK)),
                 Span::styled(format!("{:<20} {:<8} ", one_line(&a.name, 20), role), base),
                 Span::styled(format!("{:<14}", st), base.fg(color)),
-                Span::styled(format!(" {:>9} {:>6}  ", fmt_tokens(tok), ctx), base),
+                Span::styled(format!(" {:>8} {:>9} {:>5}% {:>6}  ", fmt_cost(cost), fmt_tokens(tok), cached, ctx), base),
                 Span::styled(if a.notify.is_empty() { String::new() } else { format!("⏳ {} · ", a.notify.join(" · ")) }, base.fg(WARN)),
-                Span::styled(one_line(&a.task, inner.width.saturating_sub(66) as usize), base.fg(DIM)),
+                Span::styled(one_line(&a.task, inner.width.saturating_sub(82) as usize), base.fg(DIM)),
             ]));
         }
+        let total: f64 = self.agents_of(project).iter().map(|k| self.agent_usage(k).0).sum();
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(format!("  project total {}", fmt_cost(total)), Style::default().fg(DIM)));
         let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(1), Constraint::Length(1)]).split(inner);
         f.render_widget(Paragraph::new(lines), rows[0]);
         f.render_widget(
@@ -965,7 +979,7 @@ mod tests {
         let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
         let (engine, mut ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
         let (ui_tx, mut ui) = mpsc::unbounded_channel();
-        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None };
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None };
         let mut sh = Shell::new(engine, opts, ui_tx);
         pump(&mut sh, &mut ev, &mut ui, "snapshot", |s| s.paused).await;
         assert!(screen(&mut sh).contains("No projects yet"));
@@ -1027,7 +1041,7 @@ mod tests {
         let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
         let (engine, mut ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
         let (ui_tx, mut ui) = mpsc::unbounded_channel();
-        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None };
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None };
         let mut sh = Shell::new(engine.clone(), opts, ui_tx);
         // Paused: the primary's first request is held, so it counts as busy.
         engine.create_project("Busy", dir.join("projects").join("busy"), "hello").await.unwrap();

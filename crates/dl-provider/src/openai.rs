@@ -57,6 +57,20 @@ impl OpenAiProvider {
     }
 }
 
+impl OpenAiProvider {
+    /// Account balance (DeepSeek `GET /user/balance`), e.g. "USD 12.34".
+    pub async fn balance(&self) -> Result<String, String> {
+        let root = self.base_url.trim_end_matches("/v1");
+        let r = self.client.get(format!("{root}/user/balance")).bearer_auth(&self.api_key).send().await.map_err(|e| e.to_string())?;
+        if !r.status().is_success() {
+            return Err(format!("HTTP {}", r.status().as_u16()));
+        }
+        let v: Value = r.json().await.map_err(|e| e.to_string())?;
+        let info = v["balance_infos"].as_array().and_then(|a| a.first()).ok_or("no balance in the reply")?;
+        Ok(format!("{} {}", info["currency"].as_str().unwrap_or(""), info["total_balance"].as_str().unwrap_or("?")))
+    }
+}
+
 pub fn classify_error(status: u16, body: &str) -> ProviderError {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let code = v.pointer("/error/code").or_else(|| v.get("code")).and_then(|c| c.as_str()).unwrap_or("");

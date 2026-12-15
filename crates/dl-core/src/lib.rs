@@ -86,7 +86,8 @@ pub enum Event {
     ToolFinished { call_id: String, is_error: bool, output: String, diff: Option<String> },
     QueueChanged { items: Vec<String>, paused: bool },
     QueuePopped(String),
-    Usage { last: Usage, total: Usage },
+    /// `cost`: the session's total in USD (registry prices, peak or off-peak at request time).
+    Usage { last: Usage, total: Usage, cost: f64 },
     /// Estimated context size vs. the auto-compaction threshold.
     Context { used: u64, limit: u64 },
     Compacted { call_id: String, summary: String, before: u64, after: u64 },
@@ -271,6 +272,8 @@ struct Agent {
     queue: VecDeque<(String, Vec<String>)>,
     queue_paused: bool,
     total: Usage,
+    /// Session cost so far, USD.
+    cost: f64,
     cmd_rx: mpsc::UnboundedReceiver<Command>,
     cmd_tx: mpsc::UnboundedSender<Command>,
     ev: mpsc::UnboundedSender<Event>,
@@ -367,6 +370,7 @@ impl Agent {
             queue: VecDeque::new(),
             queue_paused: false,
             total: Usage::default(),
+            cost: 0.0,
             cmd_rx,
             cmd_tx,
             ev,
@@ -480,14 +484,15 @@ impl Agent {
             self.start_memory();
             self.start_embeddings();
             for e in &self.log.entries {
-                if let Entry::Usage { usage, .. } = e {
+                if let Entry::Usage { usage, model, ts, .. } = e {
                     self.total.add(usage);
+                    self.cost += models::registry().cost(model, usage, ts.unwrap_or_else(chrono::Utc::now));
                 }
             }
             self.emit(Event::History(self.log.entries.clone()));
             self.record(Entry::Note { text: format!("resumed with model {}", self.cfg.model) });
             self.emit(Event::SessionStarted { id: self.log.id.clone(), path: self.log.path.clone(), model: self.cfg.model.clone() });
-            self.emit(Event::Usage { last: Usage::default(), total: self.total.clone() });
+            self.emit(Event::Usage { last: Usage::default(), total: self.total.clone(), cost: self.cost });
             self.last_ctx_tokens = self.overhead_tokens;
             self.chars_since_usage = message_chars(&project(&self.log.entries, &self.system_prompt()));
             self.emit_context();
@@ -1019,6 +1024,11 @@ impl Agent {
         }
     }
 
+    fn account(&mut self, model: &str, u: &Usage) {
+        self.total.add(u);
+        self.cost += models::registry().cost(model, u, chrono::Utc::now());
+    }
+
     /// Models without vision get images as text: describe new ones with the `vision` role model.
     async fn describe_images(&mut self, messages: &[dl_provider::Message]) {
         let todo = vision::undescribed(messages);
@@ -1052,9 +1062,9 @@ impl Agent {
             })
             .await;
             if let Some(u) = usage {
-                self.total.add(&u);
+                self.account(&model, &u);
                 self.record(Entry::Usage { model: model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached: None });
-                self.emit(Event::Usage { last: u, total: self.total.clone() });
+                self.emit(Event::Usage { last: u, total: self.total.clone(), cost: self.cost });
             }
             match got {
                 Ok(Ok(())) if !text.trim().is_empty() => vision::save_description(&path, text.trim()),
@@ -1202,13 +1212,14 @@ impl Agent {
         }
         self.emit(Event::AssistantDone { interrupted: partial });
         if let Some(u) = usage {
-            self.total.add(&u);
+            let m = self.cfg.model.clone();
+            self.account(&m, &u);
             self.record(Entry::Usage { model: self.cfg.model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached });
             self.last_request = Some((started, self.cfg.model.clone(), self.log.entries.len(), u.prompt_tokens));
             self.last_ctx_tokens = u.prompt_tokens + u.completion_tokens;
             self.overhead_tokens = u.prompt_tokens.saturating_sub(self.last_request_chars as u64 / 3);
             self.chars_since_usage = 0;
-            self.emit(Event::Usage { last: u, total: self.total.clone() });
+            self.emit(Event::Usage { last: u, total: self.total.clone(), cost: self.cost });
             self.emit_context();
         }
         if let Some(e) = failed {
@@ -1310,9 +1321,9 @@ impl Agent {
             }
         }
         if let Some(u) = usage {
-            self.total.add(&u);
+            self.account(&model, &u);
             self.record(Entry::Usage { model: model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached: None });
-            self.emit(Event::Usage { last: u, total: self.total.clone() });
+            self.emit(Event::Usage { last: u, total: self.total.clone(), cost: self.cost });
         }
         let missing_sections = ["## Goal", "## Next steps"].iter().any(|h| !summary.contains(h));
         if error.is_some() || summary.trim().len() < 200 || missing_sections {
