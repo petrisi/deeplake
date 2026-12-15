@@ -31,7 +31,7 @@ cargo build --release              # binary: target/release/deeplake
 export DEEPLAKE_API_KEY=sk-...     # DeepSeek API key
 deeplake models                    # registry, endpoints and roles
 deeplake doctor                    # endpoint check and a test request
-deeplake                           # start a session in the current folder
+deeplake                           # projects screen (deeplake --single: one session here)
 deeplake --mock                    # scripted offline model, no API key needed
 ```
 
