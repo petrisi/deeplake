@@ -130,6 +130,8 @@ pub fn transcript(entries: &[Entry], split: usize) -> String {
                 let who = match source {
                     UserSource::Shell => "user ran shell",
                     UserSource::Hint => "harness hint",
+                    UserSource::Peer => "message from another agent",
+                    UserSource::Notice => "harness notice",
                     _ => "user",
                 };
                 out.push_str(&format!("[{who}]\n{}\n\n", truncate_middle(text, 8000)));

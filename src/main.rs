@@ -323,6 +323,7 @@ async fn real_main() -> anyhow::Result<()> {
                     confirm: s.cfg.safety_confirm.clone().unwrap_or_default(),
                 }),
                 approvals: Some(approvals.clone()),
+                pool: None,
                 memory: if cli.no_save {
                     None
                 } else {

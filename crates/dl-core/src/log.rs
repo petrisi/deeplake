@@ -18,6 +18,10 @@ pub enum UserSource {
     Shell,
     /// A harness-generated hint (e.g. relevant skills); not typed by the user.
     Hint,
+    /// A message from another agent of the project.
+    Peer,
+    /// A harness notice (owner's words to another agent, restart); not from the user.
+    Notice,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

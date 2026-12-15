@@ -8,6 +8,7 @@ pub mod fileops;
 pub mod jobs;
 pub mod log;
 pub mod parallel;
+pub mod pool;
 pub mod sessions;
 pub mod safety;
 pub mod hints;
@@ -48,6 +49,9 @@ pub enum Command {
     ShellDone(String),
     /// Internal: a background job ended; payload is the message for the agent.
     JobDone(String),
+    /// A message from outside the conversation (another agent, a harness notice). `wake`: start a
+    /// turn when idle; otherwise it joins the log when the next turn starts.
+    Deliver { source: UserSource, text: String, wake: bool },
     /// Cancel a background job by id.
     CancelJob(u32),
     /// Internal: replace the skill library (e.g. once embeddings are attached).
@@ -147,6 +151,8 @@ pub struct CoreConfig {
     pub safety: Option<safety::SafetyConfig>,
     /// Where confirmation prompts go (shared with subagents). None = confirmations are denied.
     pub approvals: Option<safety::Approvals>,
+    /// Project tools (team, message); None outside a project.
+    pub pool: Option<Arc<dyn pool::PoolPort>>,
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
@@ -306,8 +312,10 @@ struct Agent {
     mcp_pool: Option<Arc<dl_mcp::session::Pool>>,
     owns_mcp_pool: bool,
     jobs: jobs::Jobs,
-    /// Finished-job messages waiting to be delivered.
-    job_queue: VecDeque<String>,
+    /// Messages that start a turn when idle (finished jobs, other agents).
+    job_queue: VecDeque<(UserSource, String)>,
+    /// Messages that wait for the next turn.
+    notes: Vec<(UserSource, String)>,
 }
 
 enum Busy {
@@ -388,6 +396,7 @@ impl Agent {
             owns_mcp_pool: false,
             jobs: jobs::Jobs::default(),
             job_queue: VecDeque::new(),
+            notes: vec![],
         }
     }
 
@@ -589,11 +598,11 @@ impl Agent {
                         None => summary,
                     };
                     let v = safety::Verdict { level: safety::Level::Confirm, reason, key };
-                    match ap.ask(&shown, &v, &agent, std::time::Duration::from_secs(300)).await {
+                    match ap.ask(&shown, &v, &agent).await {
                         safety::Decision::Once => dl_mcp::approval::Answer::Once,
-                        safety::Decision::Session if remember => dl_mcp::approval::Answer::Session,
-                        safety::Decision::Session => dl_mcp::approval::Answer::Once,
-                        safety::Decision::Deny => dl_mcp::approval::Answer::Deny,
+                        safety::Decision::Session | safety::Decision::Project if remember => dl_mcp::approval::Answer::Session,
+                        safety::Decision::Session | safety::Decision::Project => dl_mcp::approval::Answer::Once,
+                        safety::Decision::Deny | safety::Decision::DenyWithNote(_) => dl_mcp::approval::Answer::Deny,
                     }
                 }
             });
@@ -898,7 +907,9 @@ impl Agent {
             }
             Command::UserShell(cmd) => self.spawn_user_shell(cmd),
             Command::SwapLibrary(lib) => self.library = Some(lib),
-            Command::JobDone(text) => self.job_queue.push_back(text),
+            Command::JobDone(text) => self.job_queue.push_back((UserSource::Job, text)),
+            Command::Deliver { source, text, wake: true } => self.job_queue.push_back((source, text)),
+            Command::Deliver { source, text, wake: false } => self.notes.push((source, text)),
             Command::CancelJob(id) => {
                 let ok = self.jobs.cancel(id);
                 self.emit(Event::Notice(if ok { format!("cancelling job #{id}") } else { format!("no running job #{id}") }));
@@ -925,9 +936,9 @@ impl Agent {
         for text in std::mem::take(&mut self.pending_context) {
             self.record(Entry::User { id: new_id(), text, source: UserSource::Shell, images: vec![] });
         }
-        for text in std::mem::take(&mut self.job_queue) {
-            self.emit(Event::UserMessage { text: text.clone(), source: UserSource::Job, images: vec![] });
-            self.record(Entry::User { id: new_id(), text, source: UserSource::Job, images: vec![] });
+        for (src, text) in std::mem::take(&mut self.notes).into_iter().chain(std::mem::take(&mut self.job_queue)) {
+            self.emit(Event::UserMessage { text: text.clone(), source: src.clone(), images: vec![] });
+            self.record(Entry::User { id: new_id(), text, source: src, images: vec![] });
         }
         if self.queue.is_empty() {
             return false;
@@ -1302,6 +1313,9 @@ impl Agent {
         if let Some(sc) = &self.cfg.subagent {
             defs.push(subagent::definition(sc));
         }
+        if let Some(p) = &self.cfg.pool {
+            defs.extend(p.definitions());
+        }
         defs
     }
 
@@ -1372,6 +1386,32 @@ impl Agent {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         });
+    }
+
+    /// A project tool call (team, message). Returns false if cancelled.
+    async fn run_pool_call(&mut self, p: Arc<dyn pool::PoolPort>, call: ToolCall) -> bool {
+        self.emit(Event::State(AgentState::RunningTool(call.name.clone())));
+        self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
+        let fut = p.call(&call.name, &call.arguments);
+        tokio::pin!(fut);
+        let res = loop {
+            tokio::select! {
+                r = &mut fut => break Some(r),
+                c = self.cmd_rx.recv() => match c {
+                    None => { self.shutdown = true; break None; }
+                    Some(c) => if let Busy::Cancel = self.handle(c) { break None; },
+                },
+            }
+        };
+        let done = res.is_some();
+        let (output, is_error) = match res {
+            Some(Ok(o)) => (o, false),
+            Some(Err(e)) => (e, true),
+            None => ("[cancelled by user before completion]".to_string(), true),
+        };
+        self.record(Entry::ToolResult { id: new_id(), call_id: call.id.clone(), name: call.name.clone(), output: output.clone(), is_error, diff: None, images: vec![] });
+        self.emit(Event::ToolFinished { call_id: call.id, is_error, output, diff: None });
+        done
     }
 
     fn run_skill_call(&mut self, call: ToolCall) {
@@ -1665,6 +1705,13 @@ impl Agent {
                 self.run_skill_call(call);
                 continue;
             }
+            if let Some(p) = self.cfg.pool.clone().filter(|p| p.handles(&call.name)) {
+                if !self.run_pool_call(p, call).await {
+                    self.pause_queue_after_cancel();
+                    return false;
+                }
+                continue;
+            }
             if call.name == "write" || call.name == "edit" {
                 let path = serde_json::from_str::<serde_json::Value>(&call.arguments).ok().and_then(|a| a["path"].as_str().map(String::from)).unwrap_or_default();
                 // Tools resolve relative paths against the core's folder: check the same path.
@@ -1832,7 +1879,7 @@ impl Agent {
         }
         let agent = self.cfg.metadata.get("agent_name").and_then(|a| a.as_str()).unwrap_or("main").to_string();
         self.emit(Event::State(AgentState::RunningTool("awaiting your approval".into())));
-        let ask = ap.ask(cmd, &v, &agent, std::time::Duration::from_secs(300));
+        let ask = ap.ask(cmd, &v, &agent);
         tokio::pin!(ask);
         let decision = loop {
             tokio::select! {
@@ -1846,7 +1893,12 @@ impl Agent {
         match decision {
             None => Guard::Cancelled,
             Some(safety::Decision::Deny) => Guard::Refused(format!(
-                "DENIED by the user: {}. It was not done. Do not retry it or work around it; choose another                  approach or ask the user what they want.",
+                "DENIED by the user: {}. It was not done. Do not retry it or work around it; choose another \
+                 approach or ask the user what they want.",
+                v.reason
+            )),
+            Some(safety::Decision::DenyWithNote(note)) => Guard::Refused(format!(
+                "DENIED by the user: {}. It was not done. Do not retry it or work around it. The user's note: {note}",
                 v.reason
             )),
             Some(_) => Guard::Run,
@@ -1900,6 +1952,7 @@ impl Agent {
                 mcp_pool: self.mcp_pool.clone(),
                 safety: self.cfg.safety.clone(),
                 approvals: self.cfg.approvals.clone(),
+                pool: None,
                 metadata,
             };
             let handle = spawn(self.provider.clone(), child);
@@ -2017,6 +2070,7 @@ mod tests {
             mcp_pool: None,
             safety: None,
             approvals: None,
+            pool: None,
             metadata: Default::default(),
         }
     }
@@ -2156,6 +2210,62 @@ mod tests {
             }
         }
         panic!("no reply to {text:?}");
+    }
+
+    #[derive(Debug)]
+    struct EchoPool;
+    impl pool::PoolPort for EchoPool {
+        fn definitions(&self) -> Vec<dl_provider::ToolDef> {
+            vec![dl_provider::ToolDef { name: "team".into(), description: "test".into(), parameters: serde_json::json!({"type": "object"}) }]
+        }
+        fn call(&self, _tool: &str, arguments: &str) -> futures::future::BoxFuture<'static, Result<String, String>> {
+            let a = arguments.to_string();
+            Box::pin(async move { if a.contains("fail") { Err("no such agent".into()) } else { Ok(format!("echo {a}")) } })
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_tools_are_offered_and_called() {
+        let mut c = cfg();
+        c.pool = Some(Arc::new(EchoPool));
+        let mut h = spawn(Arc::new(MockProvider { delay: Duration::from_millis(1) }), c);
+        let mut out = vec![];
+        h.commands.send(Command::Submit(r#"call-tool team {"action":"list"}"#.into())).unwrap();
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
+            match e {
+                Event::ToolFinished { output, is_error, .. } => out.push((output, is_error)),
+                Event::AssistantDone { .. } if !out.is_empty() => break,
+                _ => {}
+            }
+        }
+        assert_eq!(out, vec![(r#"echo {"action":"list"}"#.to_string(), false)]);
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+    }
+
+    #[tokio::test]
+    async fn delivered_messages_wake_or_wait() {
+        let mut h = spawn(Arc::new(MockProvider { delay: Duration::from_millis(1) }), cfg());
+        // A note does not start a turn.
+        h.commands.send(Command::Deliver { source: UserSource::Notice, text: "[deeplake notice] owner said x".into(), wake: false }).unwrap();
+        let mut started = false;
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(500), h.events.recv()).await {
+            started |= matches!(e, Event::State(AgentState::Thinking | AgentState::Waiting));
+        }
+        assert!(!started, "a note must not wake the agent");
+        // A peer message starts a turn, and the waiting note joins it first.
+        h.commands.send(Command::Deliver { source: UserSource::Peer, text: "[deeplake message from w1] done".into(), wake: true }).unwrap();
+        let mut seen = vec![];
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
+            match e {
+                Event::UserMessage { source, .. } => seen.push(source),
+                Event::AssistantDone { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(seen, vec![UserSource::Notice, UserSource::Peer]);
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
     }
 
     fn unload_edits(path: &std::path::Path) -> (usize, usize) {
@@ -2653,7 +2763,7 @@ mod tests {
         tokio::spawn(async move {
             while let Some(req) = rx.recv().await {
                 a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if let Some(d) = answer {
+                if let Some(d) = answer.clone() {
                     let _ = req.respond.send(d);
                 }
             }

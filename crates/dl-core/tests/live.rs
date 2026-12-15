@@ -69,6 +69,7 @@ async fn live_edit_and_read_roundtrip() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);
@@ -156,6 +157,7 @@ async fn live_compaction_continuity() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);
@@ -242,6 +244,7 @@ async fn live_skill_discovery_and_use() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);
@@ -348,6 +351,7 @@ async fn live_cross_session_memory() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
 
@@ -467,6 +471,7 @@ async fn live_subagents_parallel() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);
@@ -563,6 +568,7 @@ async fn live_safeguard_denial_is_respected() {
         mcp_pool: None,
         safety: Some(dl_core::safety::SafetyConfig { mode: dl_core::safety::Mode::Standard, allow: vec![], confirm: vec![] }),
         approvals: Some(approvals),
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);
@@ -634,6 +640,7 @@ async fn live_vision_read_image() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);
@@ -698,6 +705,7 @@ async fn live_user_attached_image() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);
@@ -752,6 +760,7 @@ async fn live_background_job() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);
@@ -858,6 +867,7 @@ async fn live_web_search_skill() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);
@@ -934,6 +944,7 @@ async fn live_pack_skill() {
         mcp_pool: None,
         safety: None,
         approvals: None,
+        pool: None,
         metadata: Default::default(),
     };
     let mut h = dl_core::spawn(p, cfg);

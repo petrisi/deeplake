@@ -1485,11 +1485,16 @@ mod tests {
 // ------------------------------------------------------------------ approvals
 
 /// The user's answer to a confirmation prompt.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
     Once,
+    /// Always for this agent (its session).
     Session,
+    /// Always for every agent of the project.
+    Project,
     Deny,
+    /// Deny; the note goes back to the agent.
+    DenyWithNote(String),
 }
 
 /// A command waiting for the user's decision (shown by the UI).
@@ -1501,11 +1506,18 @@ pub struct ApprovalRequest {
     pub respond: tokio::sync::oneshot::Sender<Decision>,
 }
 
+/// Rule keys allowed without asking.
+pub type AllowSet = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
 /// Shared by the main agent and its subagents; the UI holds the receiving end.
 #[derive(Clone)]
 pub struct Approvals {
     tx: tokio::sync::mpsc::UnboundedSender<ApprovalRequest>,
-    session: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    session: AllowSet,
+    /// Shared by all agents of a project.
+    project: AllowSet,
+    /// Unanswered requests resolve to Deny after this; `None` waits indefinitely.
+    timeout: Option<std::time::Duration>,
 }
 
 impl std::fmt::Debug for Approvals {
@@ -1517,15 +1529,23 @@ impl std::fmt::Debug for Approvals {
 impl Approvals {
     pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<ApprovalRequest>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (Self { tx, session: Default::default() }, rx)
+        (Self { tx, session: Default::default(), project: Default::default(), timeout: Some(std::time::Duration::from_secs(300)) }, rx)
+    }
+
+    /// Share a project-wide allow-set and set the answer timeout (`None`: wait indefinitely).
+    pub fn with_project(mut self, project: AllowSet, timeout: Option<std::time::Duration>) -> Self {
+        self.project = project;
+        self.timeout = timeout;
+        self
     }
 
     pub fn allowed_for_session(&self, key: &str) -> bool {
-        self.session.lock().map(|s| s.contains(key)).unwrap_or(false)
+        let has = |s: &AllowSet| s.lock().map(|s| s.contains(key)).unwrap_or(false);
+        has(&self.session) || has(&self.project)
     }
 
-    /// Ask the user; resolves to Deny if the UI is gone or nobody answers within `timeout`.
-    pub async fn ask(&self, command: &str, v: &Verdict, agent: &str, timeout: std::time::Duration) -> Decision {
+    /// Ask the user; resolves to Deny if the UI is gone or nobody answers within the timeout.
+    pub async fn ask(&self, command: &str, v: &Verdict, agent: &str) -> Decision {
         if self.allowed_for_session(&v.key) {
             return Decision::Session;
         }
@@ -1533,11 +1553,18 @@ impl Approvals {
         if self.tx.send(ApprovalRequest { command: command.into(), reason: v.reason.clone(), agent: agent.into(), respond }).is_err() {
             return Decision::Deny;
         }
-        let d = tokio::time::timeout(timeout, rx).await.ok().and_then(|r| r.ok()).unwrap_or(Decision::Deny);
-        if d == Decision::Session {
-            if let Ok(mut s) = self.session.lock() {
-                s.insert(v.key.clone());
-            }
+        let d = match self.timeout {
+            Some(t) => tokio::time::timeout(t, rx).await.ok().and_then(|r| r.ok()),
+            None => rx.await.ok(),
+        }
+        .unwrap_or(Decision::Deny);
+        let set = match d {
+            Decision::Session => Some(&self.session),
+            Decision::Project => Some(&self.project),
+            _ => None,
+        };
+        if let Some(Ok(mut s)) = set.map(|s| s.lock()) {
+            s.insert(v.key.clone());
         }
         d
     }

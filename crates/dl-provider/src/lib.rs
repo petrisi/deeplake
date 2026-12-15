@@ -1,5 +1,6 @@
 //! Model providers: OpenAI-compatible chat completions (streaming), a router by model id, and a mock.
 
+pub mod gate;
 pub mod limit;
 pub mod mock;
 pub mod models;

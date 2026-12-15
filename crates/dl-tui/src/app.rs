@@ -146,6 +146,8 @@ pub struct App {
     approvals: std::collections::VecDeque<dl_core::safety::ApprovalRequest>,
     /// When the front prompt appeared: keys in the first moment are ignored (typing-ahead guard).
     approval_shown: Option<Instant>,
+    /// Typing a note for "deny with note".
+    approval_note: Option<String>,
 }
 
 /// Keys that insert a newline, as advertised. Windows reports Shift with Enter through the console
@@ -207,6 +209,7 @@ impl App {
             side_jobs: false,
             approvals: Default::default(),
             approval_shown: None,
+            approval_note: None,
         }
     }
 
@@ -223,11 +226,15 @@ impl App {
 
     fn answer_approval(&mut self, d: dl_core::safety::Decision) {
         if let Some(req) = self.approvals.pop_front() {
-            let what = match d {
-                dl_core::safety::Decision::Once => "✔ allowed once",
-                dl_core::safety::Decision::Session => "✔ allowed for this session",
-                dl_core::safety::Decision::Deny => "✖ denied",
+            use dl_core::safety::Decision;
+            let what = match &d {
+                Decision::Once => "✔ allowed once".to_string(),
+                Decision::Session => "✔ allowed for this agent".to_string(),
+                Decision::Project => "✔ allowed for this project".to_string(),
+                Decision::Deny => "✖ denied".to_string(),
+                Decision::DenyWithNote(n) => format!("✖ denied (note: {n})"),
             };
+            self.approval_note = None;
             self.items.push(Item::Notice(format!("{what}: {}", req.command)));
             let _ = req.respond.send(d);
             self.approval_shown = (!self.approvals.is_empty()).then(Instant::now);
@@ -268,6 +275,9 @@ impl App {
             }
             Event::UserMessage { text, source: UserSource::Job, .. } => {
                 self.items.push(Item::Notice(format!("⚙ {}", text.lines().next().unwrap_or(""))));
+            }
+            Event::UserMessage { text, source: UserSource::Peer | UserSource::Notice, .. } => {
+                self.items.push(Item::Notice(format!("✉ {text}")));
             }
             Event::UserMessage { text, source, images } => {
                 self.items.push(Item::User { text, queued: source == UserSource::Queued, images });
@@ -409,6 +419,7 @@ impl App {
                 Entry::User { text, source, .. } if source == UserSource::Shell => self.add_user_shell_from_log(&text),
                 Entry::User { source: UserSource::Hint, .. } => {}
                 Entry::User { text, source: UserSource::Job, .. } => self.items.push(Item::Notice(format!("⚙ {}", text.lines().next().unwrap_or("")))),
+                Entry::User { text, source: UserSource::Peer | UserSource::Notice, .. } => self.items.push(Item::Notice(format!("✉ {text}"))),
                 Entry::User { text, source, images, .. } => {
                     n += 1;
                     self.items.push(Item::User { text, queued: source == UserSource::Queued, images });
@@ -523,15 +534,32 @@ impl App {
             self.learn_key(k);
             return;
         }
-        // A pending safeguard prompt is modal: only y / a / n / Esc do anything.
+        // A pending safeguard prompt is modal: only its keys do anything.
         if !self.approvals.is_empty() {
             use dl_core::safety::Decision;
             if self.approval_shown.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(600)) {
                 return; // keys typed just before the prompt appeared must not answer it
             }
+            if let Some(note) = self.approval_note.as_mut() {
+                match k.code {
+                    KeyCode::Enter if !note.trim().is_empty() => {
+                        let n = note.trim().to_string();
+                        self.answer_approval(Decision::DenyWithNote(n));
+                    }
+                    KeyCode::Esc => self.approval_note = None,
+                    KeyCode::Backspace => {
+                        note.pop();
+                    }
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => note.push(c),
+                    _ => {}
+                }
+                return;
+            }
             match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.answer_approval(Decision::Once),
                 KeyCode::Char('a') | KeyCode::Char('A') => self.answer_approval(Decision::Session),
+                KeyCode::Char('p') | KeyCode::Char('P') => self.answer_approval(Decision::Project),
+                KeyCode::Char('d') | KeyCode::Char('D') => self.approval_note = Some(String::new()),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.answer_approval(Decision::Deny),
                 _ => {}
             }
@@ -1457,14 +1485,26 @@ impl App {
             let color = if l.starts_with("+ ") { OK } else if l.starts_with("- ") { ERR } else { WARN };
             lines.push(Line::styled(text, Style::default().fg(color)));
         }
-        lines.push(Line::from(vec![
-            Span::styled(" y ", Style::default().fg(Color::Black).bg(OK)),
-            Span::raw(" allow once   "),
-            Span::styled(" a ", Style::default().fg(Color::Black).bg(WARN)),
-            Span::raw(" allow this for the session   "),
-            Span::styled(" n ", Style::default().fg(Color::Black).bg(ERR)),
-            Span::raw(" deny (Esc)"),
-        ]));
+        if let Some(note) = &self.approval_note {
+            lines.push(Line::from(vec![
+                Span::styled(" note ", Style::default().fg(Color::Black).bg(ERR)),
+                Span::raw(format!(" {note}▏")),
+                Span::styled("  Enter deny with this note · Esc back", Style::default().fg(DIM)),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(" y ", Style::default().fg(Color::Black).bg(OK)),
+                Span::raw(" once  "),
+                Span::styled(" a ", Style::default().fg(Color::Black).bg(WARN)),
+                Span::raw(" always (agent)  "),
+                Span::styled(" p ", Style::default().fg(Color::Black).bg(WARN)),
+                Span::raw(" always (project)  "),
+                Span::styled(" n ", Style::default().fg(Color::Black).bg(ERR)),
+                Span::raw(" deny  "),
+                Span::styled(" d ", Style::default().fg(Color::Black).bg(ERR)),
+                Span::raw(" deny with note"),
+            ]));
+        }
         f.render_widget(Paragraph::new(lines), inner);
     }
 
@@ -1722,6 +1762,7 @@ mod tests {
             mcp_pool: None,
             safety: None,
             approvals: None,
+            pool: None,
             metadata: Default::default(),
         };
         let mut core = dl_core::spawn(Arc::new(MockProvider { delay: Duration::from_millis(2) }), cfg);
@@ -1880,7 +1921,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
         let sc = screen(&term);
-        assert!(sc.contains("wants to run") && sc.contains("$ rm -rf /srv/old-backups") && sc.contains("allow once"), "{sc}");
+        assert!(sc.contains("wants to run") && sc.contains("$ rm -rf /srv/old-backups") && sc.contains("always (project)"), "{sc}");
         // Typing that was already in flight when the prompt appeared does nothing.
         type_str(&mut app, "yes, also");
         assert!(app.editor.is_empty());
@@ -1891,6 +1932,23 @@ mod tests {
         assert!(app.editor.is_empty());
         app.on_term(key(KeyCode::Char('n')));
         assert_eq!(rrx.try_recv().unwrap(), dl_core::safety::Decision::Deny);
+    }
+
+    #[test]
+    fn approval_deny_with_note() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "deepseek-flash".into(), "mock".into());
+        let (rtx, mut rrx) = tokio::sync::oneshot::channel();
+        app.push_approval(dl_core::safety::ApprovalRequest { command: "git push --force origin main".into(), reason: "force push".into(), agent: "main".into(), respond: rtx });
+        app.approval_shown = Some(Instant::now() - std::time::Duration::from_secs(1));
+        app.on_term(key(KeyCode::Char('d')));
+        type_str(&mut app, "use a branch");
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(screen(&term).contains("use a branch"));
+        app.on_term(key(KeyCode::Enter));
+        assert_eq!(rrx.try_recv().unwrap(), dl_core::safety::Decision::DenyWithNote("use a branch".into()));
+        assert!(app.editor.is_empty());
     }
 
     #[test]

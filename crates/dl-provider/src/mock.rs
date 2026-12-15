@@ -120,6 +120,14 @@ impl Provider for MockProvider {
                     return;
                 }
             }
+            // "call-tool NAME {json}": one call to any tool (project tools in engine tests).
+            if let (Some(rest), true) = (last_user.strip_prefix("call-tool "), matches!(&last, Some(m) if m.role == Role::User)) {
+                let (name, args) = rest.trim().split_once(' ').unwrap_or((rest.trim(), "{}"));
+                let id = format!("call_{name}_{}", req.messages.len());
+                let _ = tx.send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some(id), name: Some(name.into()), arguments: args.trim().into() })).await;
+                let _ = tx.send(Ok(StreamEvent::Finish("tool_calls".into()))).await;
+                return;
+            }
             // Image tests: view an image file with `read`.
             if let (Some(path), true) = (last_user.strip_prefix("view-image "), matches!(&last, Some(m) if m.role == Role::User)) {
                 let args = serde_json::json!({ "path": path.trim() }).to_string();
