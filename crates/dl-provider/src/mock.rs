@@ -121,7 +121,7 @@ impl Provider for MockProvider {
                 }
             }
             // "call-tool NAME {json}": one call to any tool (project tools in engine tests).
-            if let (Some(rest), true) = (last_user.strip_prefix("call-tool "), matches!(&last, Some(m) if m.role == Role::User)) {
+            if let (Some(rest), true) = (last_user.strip_prefix("call-tool "), matches!(&last, Some(m) if m.role == Role::User && m.content == last_user)) {
                 let (name, args) = rest.trim().split_once(' ').unwrap_or((rest.trim(), "{}"));
                 let id = format!("call_{name}_{}", req.messages.len());
                 let _ = tx.send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some(id), name: Some(name.into()), arguments: args.trim().into() })).await;

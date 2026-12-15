@@ -3,6 +3,7 @@
 //! One actor task owns all state. The UI and the agents' project tools talk to it through
 //! `EngineHandle`; everything agents do reaches the UI as tagged `EngineEvent`s.
 
+pub mod notify;
 pub mod store;
 pub mod team;
 
@@ -62,6 +63,8 @@ pub struct AgentView {
     pub role: Role,
     pub task: String,
     pub dismissed: bool,
+    /// Pending wake-ups (primary): labels like "#2 timer 9 min".
+    pub notify: Vec<String>,
 }
 
 /// What the application needs to build an agent's core.
@@ -98,6 +101,12 @@ pub(crate) enum Req {
     Started { key: AgentKey, path: PathBuf },
     /// From a forwarder: the core ended.
     Ended { key: AgentKey },
+    /// From a forwarder: the agent finished a turn; its last reply.
+    TurnEnded { key: AgentKey, last: String },
+    TurnStarted { key: AgentKey },
+    Notify { key: AgentKey, args: serde_json::Value, reply: oneshot::Sender<Result<String, String>> },
+    /// A timer is due.
+    Timer { key: AgentKey, id: u32 },
 }
 
 #[derive(Clone)]
@@ -182,6 +191,16 @@ struct Project {
     file: ProjectFile,
     allow: AllowSet,
     live: BTreeMap<String, Live>,
+    /// Pending wake-ups per agent.
+    subs: BTreeMap<String, Vec<notify::Sub>>,
+    /// Times each agent was woken (messages, owner input, wake-ups).
+    wakes: BTreeMap<String, u64>,
+    /// When each agent's current or last turn started.
+    turn_start: BTreeMap<String, std::time::Instant>,
+    /// Each agent's last turn end and reply.
+    last_end: BTreeMap<String, (std::time::Instant, String)>,
+    /// Last message time per (recipient, sender).
+    last_msg: BTreeMap<(String, String), std::time::Instant>,
 }
 
 struct Engine {
@@ -193,6 +212,9 @@ struct Engine {
     handle: EngineHandle,
     projects: BTreeMap<String, Project>,
     primaries_started: usize,
+    next_sub: u32,
+    /// Wake-up notices to send after the current request (after the messages they follow).
+    pending_wake: Vec<(AgentKey, String)>,
     stopping: bool,
     /// `StopAll` has been sent to the cores.
     stop_sent: bool,
@@ -213,6 +235,8 @@ pub fn start(provider: Arc<dyn Provider>, factory: ConfigFactory, store: Store) 
         handle: handle.clone(),
         projects: BTreeMap::new(),
         primaries_started: 0,
+        next_sub: 1,
+        pending_wake: vec![],
         stopping: false,
         stop_sent: false,
     };
@@ -230,6 +254,9 @@ impl Engine {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Req>) {
         while let Some(req) = rx.recv().await {
             self.handle_req(req);
+            for (k, t) in std::mem::take(&mut self.pending_wake) {
+                self.deliver(&k, UserSource::Notice, t, true);
+            }
             if self.stopping && self.stop_sent && self.projects.values().all(|p| p.live.is_empty()) {
                 let _ = self.events.send(EngineEvent::Stopped);
                 self.stopping = false;
@@ -287,6 +314,23 @@ impl Engine {
                     }
                 }
             }
+            Req::TurnEnded { key, last } => {
+                if let Some(p) = self.projects.get_mut(&key.project) {
+                    p.last_end.insert(key.agent.clone(), (std::time::Instant::now(), last.clone()));
+                }
+                self.turn_ended(&key, last)
+            }
+            Req::TurnStarted { key } => {
+                if let Some(p) = self.projects.get_mut(&key.project) {
+                    p.turn_start.insert(key.agent.clone(), std::time::Instant::now());
+                }
+            }
+            Req::Notify { key, args, reply } => {
+                let r = self.notify(&key, &args);
+                let _ = reply.send(r);
+                self.changed();
+            }
+            Req::Timer { key, id } => self.timer_due(&key, id),
             Req::Ended { key } => {
                 if let Some(p) = self.projects.get_mut(&key.project) {
                     p.live.remove(&key.agent);
@@ -305,7 +349,18 @@ impl Engine {
                     id: p.file.id.clone(),
                     name: p.file.name.clone(),
                     root: p.file.root.clone(),
-                    agents: p.file.agents.iter().map(|a| AgentView { name: a.name.clone(), role: a.role, task: a.task.clone(), dismissed: a.dismissed }).collect(),
+                    agents: p
+                        .file
+                        .agents
+                        .iter()
+                        .map(|a| AgentView {
+                            name: a.name.clone(),
+                            role: a.role,
+                            task: a.task.clone(),
+                            dismissed: a.dismissed,
+                            notify: p.subs.get(&a.name).map(|v| v.iter().map(|s| s.label()).collect()).unwrap_or_default(),
+                        })
+                        .collect(),
                 })
                 .collect(),
         }
@@ -319,7 +374,7 @@ impl Engine {
         for file in self.store.load_projects() {
             let id = file.id.clone();
             let agents: Vec<AgentRecord> = file.agents.iter().filter(|a| !a.dismissed).cloned().collect();
-            self.projects.insert(id.clone(), Project { file, allow: Default::default(), live: BTreeMap::new() });
+            self.projects.insert(id.clone(), Project { file, allow: Default::default(), live: BTreeMap::new(), subs: BTreeMap::new(), wakes: BTreeMap::new(), turn_start: BTreeMap::new(), last_end: BTreeMap::new(), last_msg: BTreeMap::new() });
             // Primary first: it is the one that may run memory catch-up.
             let mut agents = agents;
             agents.sort_by_key(|a| a.role != Role::Primary);
@@ -356,7 +411,7 @@ impl Engine {
             w.last_base = Some(base.to_path_buf());
             let _ = self.store.save_workspace(&w);
         }
-        self.projects.insert(id.clone(), Project { file, allow: Default::default(), live: BTreeMap::new() });
+        self.projects.insert(id.clone(), Project { file, allow: Default::default(), live: BTreeMap::new(), subs: BTreeMap::new(), wakes: BTreeMap::new(), turn_start: BTreeMap::new(), last_end: BTreeMap::new(), last_msg: BTreeMap::new() });
         self.start_core(&id, PRIMARY, Role::Primary, None, Some(task));
         self.changed();
         Ok(id)
@@ -391,6 +446,17 @@ impl Engine {
         if let Some(l) = p.live.get(name) {
             let _ = l.commands.send(Command::Shutdown);
         }
+        // Wake-ups waiting for it stop waiting.
+        for subs in p.subs.values_mut() {
+            for s in subs.iter_mut() {
+                match &mut s.kind {
+                    notify::Kind::Idle { agents, .. } | notify::Kind::Reports { agents, .. } => agents.retain(|a| a != name),
+                    _ => {}
+                }
+            }
+            subs.retain(|s| !matches!(&s.kind, notify::Kind::Idle { agents, .. } | notify::Kind::Reports { agents, .. } if agents.is_empty()));
+        }
+        p.subs.remove(name);
         self.changed();
         Ok(format!("dismissed `{name}`"))
     }
@@ -445,8 +511,19 @@ impl Engine {
             return Err("no other agents in this project".into());
         }
         let body = format!("[deeplake message from {} to {}]\n{text}", from.agent, to.join(", "));
+        let mut changed = false;
         for t in &to {
-            self.send(&AgentKey::new(&from.project, t), Command::Deliver { source: UserSource::Peer, text: body.clone(), wake: true });
+            let key = AgentKey::new(&from.project, t);
+            if let Some(p) = self.projects.get_mut(&from.project) {
+                p.last_msg.insert((t.clone(), from.agent.clone()), std::time::Instant::now());
+            }
+            // Held for a `reports` wake-up: delivered now, wakes when the set is complete.
+            let held = self.hold_report(&key, &from.agent);
+            changed |= held;
+            self.deliver(&key, UserSource::Peer, body.clone(), !held);
+        }
+        if changed {
+            self.changed();
         }
         Ok(format!("delivered to {}", to.join(", ")))
     }
@@ -459,6 +536,11 @@ impl Engine {
             let st = states.get(&AgentKey::new(project, &a.name)).map(state_label).unwrap_or("stopped");
             let role = if a.role == Role::Primary { "primary" } else { "agent" };
             out.push_str(&format!("- {} ({role}, {st}): {}\n", a.name, one_line(&a.task, 160)));
+        }
+        for (owner, subs) in &p.subs {
+            for s in subs {
+                out.push_str(&format!("  wake-up for {owner}: {}\n", s.label()));
+            }
         }
         let gone: Vec<&str> = p.file.agents.iter().filter(|a| a.dismissed).map(|a| a.name.as_str()).collect();
         if !gone.is_empty() {
@@ -475,7 +557,188 @@ impl Engine {
             }
         }
         let cmd = if images.is_empty() { Command::Submit(text) } else { Command::SubmitWithImages(text, images) };
+        if let Some(p) = self.projects.get_mut(&key.project) {
+            *p.wakes.entry(key.agent.clone()).or_default() += 1;
+        }
         self.send(key, cmd);
+    }
+
+    /// Deliver to an agent; waking deliveries are counted (timers skip after a wake).
+    fn deliver(&mut self, key: &AgentKey, source: UserSource, text: String, wake: bool) {
+        if wake {
+            if let Some(p) = self.projects.get_mut(&key.project) {
+                *p.wakes.entry(key.agent.clone()).or_default() += 1;
+            }
+        }
+        self.send(key, Command::Deliver { source, text, wake });
+    }
+
+    fn wakes(&self, key: &AgentKey) -> u64 {
+        self.projects.get(&key.project).and_then(|p| p.wakes.get(&key.agent)).copied().unwrap_or(0)
+    }
+
+    /// A message from `from` to `key` completes part of a `reports` wake-up. Fires it when complete.
+    fn hold_report(&mut self, key: &AgentKey, from: &str) -> bool {
+        let Some(subs) = self.projects.get_mut(&key.project).and_then(|p| p.subs.get_mut(&key.agent)) else { return false };
+        let Some(i) = subs.iter().position(|s| matches!(&s.kind, notify::Kind::Reports { agents, got } if agents.iter().any(|a| a == from) && !got.iter().any(|g| g == from)))
+        else {
+            return false;
+        };
+        let complete = match &mut subs[i].kind {
+            notify::Kind::Reports { agents, got } => {
+                got.push(from.to_string());
+                got.len() == agents.len()
+            }
+            _ => false,
+        };
+        if complete {
+            let sub = subs.remove(i);
+            let names = match &sub.kind {
+                notify::Kind::Reports { agents, .. } => agents.join(", "),
+                _ => String::new(),
+            };
+            let key = key.clone();
+            // After the message itself, so the notice comes last.
+            let text = format!("{} Wake-up #{}: all reports are in ({names}); they are in the messages above.{}", dl_core::log::NOTICE, sub.id, note(&sub.note));
+            self.pending_wake.push((key, text));
+        }
+        true
+    }
+
+    fn notify(&mut self, key: &AgentKey, a: &serde_json::Value) -> Result<String, String> {
+        let names = self.active_names(&key.project);
+        let wakes = self.wakes(key);
+        let states = self.handle.states.lock().unwrap().clone();
+        let p = self.projects.get_mut(&key.project).ok_or("no such project")?;
+        // What already happened during the caller's current turn counts (a fast agent may finish
+        // between the caller's `message` and this call).
+        let since = p.turn_start.get(&key.agent).copied();
+        let ended: Vec<(String, String)> = p
+            .last_end
+            .iter()
+            .filter(|(n, (t, _))| since.is_some_and(|s| *t > s) && states.get(&AgentKey::new(&key.project, n)) == Some(&AgentState::Idle))
+            .map(|(n, (_, l))| (n.clone(), l.clone()))
+            .collect();
+        let reported: Vec<String> = p
+            .last_msg
+            .iter()
+            .filter(|((to, _), t)| *to == key.agent && since.is_some_and(|s| **t > s))
+            .map(|((_, from), _)| from.clone())
+            .collect();
+        let subs = p.subs.entry(key.agent.clone()).or_default();
+        let action = a["action"].as_str().unwrap_or("");
+        let note_text = a["note"].as_str().unwrap_or("").trim().to_string();
+        let agents = || -> Result<Vec<String>, String> {
+            let v: Vec<String> = a["agents"].as_array().map(|x| x.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).collect()).unwrap_or_default();
+            if v.is_empty() {
+                return Err("`agents` is required".into());
+            }
+            for n in &v {
+                if !names.contains(n) || *n == key.agent {
+                    return Err(format!("no other active agent `{n}`; agents: {}", names.join(", ")));
+                }
+            }
+            Ok(v)
+        };
+        match action {
+            "list" => Ok(if subs.is_empty() { "no pending wake-ups".into() } else { subs.iter().map(|s| format!("{}{}", s.label(), note(&s.note))).collect::<Vec<_>>().join("\n") }),
+            "cancel" => {
+                let id = a["id"].as_u64().ok_or("`id` is required")? as u32;
+                let n = subs.len();
+                subs.retain(|s| s.id != id);
+                if subs.len() < n { Ok(format!("cancelled #{id}")) } else { Err(format!("no pending wake-up #{id}")) }
+            }
+            "idle" | "reports" | "timer" => {
+                if subs.len() >= notify::MAX_PENDING {
+                    return Err(format!("at most {} pending wake-ups; cancel one first", notify::MAX_PENDING));
+                }
+                let kind = match action {
+                    "idle" => {
+                        let ag = agents()?;
+                        let done = ended.iter().filter(|(n, _)| ag.contains(n)).cloned().collect();
+                        notify::Kind::Idle { agents: ag, all: a["all"].as_bool().unwrap_or(true), done }
+                    }
+                    "reports" => {
+                        let ag = agents()?;
+                        let got = reported.iter().filter(|n| ag.contains(n)).cloned().collect();
+                        notify::Kind::Reports { agents: ag, got }
+                    }
+                    _ => {
+                        let m = notify::minutes(&a["minutes"])?;
+                        notify::Kind::Timer { at: notify::deadline(m), minutes: m, skip_if_woken: a["skip_if_woken"].as_bool().unwrap_or(true) }
+                    }
+                };
+                let id = self.next_sub;
+                self.next_sub += 1;
+                if let notify::Kind::Timer { minutes, .. } = &kind {
+                    let (tx, k, m) = (self.handle.tx.clone(), key.clone(), *minutes);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(notify::minute() * m as u32).await;
+                        let _ = tx.send(Req::Timer { key: k, id });
+                    });
+                }
+                let sub = notify::Sub { id, kind, note: note_text, wakes_at_start: wakes };
+                let label = sub.label();
+                let complete = match &sub.kind {
+                    notify::Kind::Idle { agents, all, done } => !done.is_empty() && (!*all || done.len() == agents.len()),
+                    notify::Kind::Reports { agents, got } => got.len() == agents.len(),
+                    _ => false,
+                };
+                if complete {
+                    return Ok(format!("#{id}: already done during this turn (see the messages and notices you have); nothing to wait for"));
+                }
+                subs.push(sub);
+                Ok(format!("set {label}. End your turn now; you will be woken."))
+            }
+            other => Err(format!("unknown action `{other}`: use idle, reports, timer, list or cancel")),
+        }
+    }
+
+    fn turn_ended(&mut self, key: &AgentKey, last: String) {
+        let Some(p) = self.projects.get_mut(&key.project) else { return };
+        let mut fired = vec![];
+        for (owner, subs) in p.subs.iter_mut() {
+            let mut i = 0;
+            while i < subs.len() {
+                let complete = match &mut subs[i].kind {
+                    notify::Kind::Idle { agents, all, done } if agents.iter().any(|a| *a == key.agent) && !done.iter().any(|(d, _)| *d == key.agent) => {
+                        done.push((key.agent.clone(), last.clone()));
+                        !*all || done.len() == agents.len()
+                    }
+                    _ => false,
+                };
+                if complete {
+                    let sub = subs.remove(i);
+                    if let notify::Kind::Idle { done, .. } = &sub.kind {
+                        let mut text = format!("{} Wake-up #{}: {} finished {}.{}", dl_core::log::NOTICE, sub.id, done.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", "), if done.len() == 1 { "its turn" } else { "their turns" }, note(&sub.note));
+                        for (d, t) in done {
+                            text.push_str(&format!("\n--- last reply of {d} ---\n{}", notify::excerpt(t)));
+                        }
+                        fired.push((AgentKey::new(&key.project, owner), text));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for (k, t) in fired {
+            self.deliver(&k, UserSource::Notice, t, true);
+        }
+        self.changed();
+    }
+
+    fn timer_due(&mut self, key: &AgentKey, id: u32) {
+        let wakes = self.wakes(key);
+        let Some(subs) = self.projects.get_mut(&key.project).and_then(|p| p.subs.get_mut(&key.agent)) else { return };
+        let Some(i) = subs.iter().position(|s| s.id == id) else { return };
+        let sub = subs.remove(i);
+        if let notify::Kind::Timer { minutes, skip_if_woken, .. } = sub.kind {
+            if !(skip_if_woken && wakes > sub.wakes_at_start) {
+                let text = format!("{} Wake-up #{id}: your {minutes}-minute timer.{}", dl_core::log::NOTICE, note(&sub.note));
+                self.deliver(key, UserSource::Notice, text, true);
+            }
+        }
+        self.changed();
     }
 
     fn send(&self, key: &AgentKey, cmd: Command) {
@@ -555,13 +818,33 @@ async fn forward(
     engine: EngineHandle,
 ) {
     let mut approvals_open = true;
+    let (mut text, mut last, mut busy) = (String::new(), String::new(), false);
     loop {
         tokio::select! {
             ev = core.events.recv() => match ev {
                 Some(ev) => {
                     match &ev {
+                        Event::TextDelta(d) => text.push_str(d),
+                        Event::AssistantDone { .. } => {
+                            if !text.trim().is_empty() {
+                                last = std::mem::take(&mut text);
+                            }
+                            text.clear();
+                        }
                         Event::State(s) => {
                             engine.states.lock().unwrap().insert(key.clone(), s.clone());
+                            match s {
+                                AgentState::Idle if busy => {
+                                    busy = false;
+                                    let _ = engine.tx.send(Req::TurnEnded { key: key.clone(), last: std::mem::take(&mut last) });
+                                }
+                                AgentState::Idle => {}
+                                _ if !busy => {
+                                    busy = true;
+                                    let _ = engine.tx.send(Req::TurnStarted { key: key.clone() });
+                                }
+                                _ => {}
+                            }
                         }
                         Event::SessionStarted { path: Some(p), .. } => {
                             let _ = engine.tx.send(Req::Started { key: key.clone(), path: p.clone() });
@@ -580,6 +863,10 @@ async fn forward(
     }
     let _ = (&mut core.task).await;
     let _ = engine.tx.send(Req::Ended { key });
+}
+
+fn note(n: &str) -> String {
+    if n.is_empty() { String::new() } else { format!(" Your note: {n}") }
 }
 
 fn state_label(s: &AgentState) -> &'static str {

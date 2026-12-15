@@ -781,6 +781,7 @@ impl Shell {
                 Span::styled(format!("{:<20} {:<8} ", one_line(&a.name, 20), role), base),
                 Span::styled(format!("{:<14}", st), base.fg(color)),
                 Span::styled(format!(" {:>9} {:>6}  ", fmt_tokens(tok), ctx), base),
+                Span::styled(if a.notify.is_empty() { String::new() } else { format!("⏳ {} · ", a.notify.join(" · ")) }, base.fg(WARN)),
                 Span::styled(one_line(&a.task, inner.width.saturating_sub(66) as usize), base.fg(DIM)),
             ]));
         }

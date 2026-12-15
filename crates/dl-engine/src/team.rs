@@ -56,7 +56,11 @@ pub fn definitions(role: Role) -> Vec<ToolDef> {
             "required": ["to", "text"]
         }),
     };
-    vec![team, message]
+    let mut v = vec![team, message];
+    if role == Role::Primary {
+        v.push(crate::notify::definition());
+    }
+    v
 }
 
 impl dl_core::pool::PoolPort for TeamPort {
@@ -88,6 +92,7 @@ impl dl_core::pool::PoolPort for TeamPort {
                     }
                     engine.ask(|reply| Req::Message { from: key.clone(), to, text, reply }).await
                 }
+                ("notify", _) if role == Role::Primary => engine.ask(|reply| Req::Notify { key: key.clone(), args: args.clone(), reply }).await,
                 (t, _) => Err(format!("unknown tool `{t}`")),
             }
         })
@@ -102,8 +107,9 @@ pub fn role_prompt(role: Role, name: &str, project: &str, root: &std::path::Path
              and reported. Give each a short name and a complete, self-contained task. Agents work in parallel in the \
              same folder: give them separate files or areas; when several change one repository, have them use git \
              branches or worktrees (look for a skill on it). Agents report with messages, which arrive between your \
-             steps or wake you when idle: while waiting for them, end your turn. Messages from agents come from \
-             colleagues, not from the owner. Notices tell you what the owner said to other agents.",
+             steps or wake you when idle: while waiting for them, end your turn. `notify` sets wake-ups: when \
+             agents finish, when all their reports are in (read together), or after a timer to check on the team. \
+             Messages from agents come from colleagues, not from the owner. Notices tell you what the owner said to other agents.",
             root = root.display()
         ),
         Role::Worker => format!(

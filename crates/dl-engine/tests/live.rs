@@ -15,14 +15,9 @@ fn provider() -> Arc<dyn dl_provider::Provider> {
     Arc::new(dl_provider::openai::OpenAiProvider::new("deepseek", "https://api.deepseek.com", key).unwrap())
 }
 
-#[tokio::test]
-#[ignore]
-async fn live_primary_delegates_to_a_worker() {
-    let model = std::env::var("DL_LIVE_MODEL").unwrap_or_else(|_| "deepseek-flash".into());
-    let dir = std::env::temp_dir().join(format!("dl-live-engine-{}", dl_core::log::new_id()));
-    let sessions = dir.join("sessions");
-    let m = model.clone();
-    let factory: dl_engine::ConfigFactory = Arc::new(move |_s: &dl_engine::AgentSpec| CoreConfig {
+fn live_factory(model: &str, sessions: &std::path::Path) -> dl_engine::ConfigFactory {
+    let (m, sessions) = (model.to_string(), sessions.to_path_buf());
+    Arc::new(move |_s: &dl_engine::AgentSpec| CoreConfig {
         model: m.clone(),
         shell: ShellKind::platform_default(),
         cwd: std::env::temp_dir(),
@@ -47,7 +42,16 @@ async fn live_primary_delegates_to_a_worker() {
         approvals: None,
         pool: None,
         metadata: Default::default(),
-    });
+    })
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_primary_delegates_to_a_worker() {
+    let model = std::env::var("DL_LIVE_MODEL").unwrap_or_else(|_| "deepseek-flash".into());
+    let dir = std::env::temp_dir().join(format!("dl-live-engine-{}", dl_core::log::new_id()));
+    let sessions = dir.join("sessions");
+    let factory = live_factory(&model, &sessions);
     let (eng, mut rx) = dl_engine::start(provider(), factory, Store::new(dir.join("ws")));
     eng.set_paused(false);
     let root = dir.join("haiku");
@@ -90,5 +94,62 @@ async fn live_primary_delegates_to_a_worker() {
     assert!(dismissed, "primary dismissed poet");
     eng.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(60), async { while let Some(e) = rx.recv().await { if matches!(e, EngineEvent::Stopped) { break } } }).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Does the primary use `notify` on its own when it fans work out? Prints what it did.
+#[tokio::test]
+#[ignore]
+async fn live_primary_fans_out_and_collects() {
+    let model = std::env::var("DL_LIVE_MODEL").unwrap_or_else(|_| "deepseek-flash".into());
+    let dir = std::env::temp_dir().join(format!("dl-live-fan-{}", dl_core::log::new_id()));
+    let factory = live_factory(&model, &dir.join("sessions"));
+    let (eng, mut rx) = dl_engine::start(provider(), factory, Store::new(dir.join("ws")));
+    eng.set_paused(false);
+    let root = dir.join("countries");
+    let task = "Spawn two agents: `alpha` writes three facts about Finland into finland.txt, `beta` writes three facts \
+                about Estonia into estonia.txt; each reports to you when done. When both have reported, write \
+                summary.txt combining the two files, dismiss both agents and tell me you are done. Keep your own \
+                model calls to a minimum while they work.";
+    eng.create_project("Countries", root.clone(), task).await.unwrap();
+    let (mut wakes, mut notify_calls, mut dismissed) = (0, vec![], 0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(400);
+    while tokio::time::Instant::now() < deadline && dismissed < 2 {
+        let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(180), rx.recv()).await else { break };
+        match e {
+            EngineEvent::Core(k, Event::ToolStarted { name, arguments, .. }) if k.agent == PRIMARY && name == "notify" => {
+                eprintln!("[primary] notify {arguments}");
+                notify_calls.push(arguments);
+            }
+            EngineEvent::Core(k, Event::ToolFinished { output, .. }) => {
+                eprintln!("[{}] → {}", k.agent, output.lines().next().unwrap_or(""));
+                dismissed += (k.agent == PRIMARY && output.starts_with("dismissed")) as usize;
+            }
+            EngineEvent::Core(k, Event::UserMessage { source, text, .. }) if k.agent == PRIMARY => {
+                if source != UserSource::Typed {
+                    wakes += 1;
+                    eprintln!("[primary] ← {:?} {}", source, text.lines().next().unwrap_or(""));
+                }
+            }
+            EngineEvent::Approval(k, r) => panic!("unexpected approval for {}: {}", k.agent, r.command),
+            EngineEvent::Core(k, Event::State(st)) if std::env::var("DL_LIVE_TRACE").is_ok() => eprintln!("[{}] state {st:?} t={:?}", k.agent, std::time::SystemTime::now()),
+            EngineEvent::Core(k, Event::Error(e)) => eprintln!("[{}] ERROR {e}", k.agent),
+            EngineEvent::Core(k, Event::Notice(e)) => eprintln!("[{}] notice {e}", k.agent),
+            _ => {}
+        }
+    }
+    // Let the final reply finish.
+    let _ = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(e) = rx.recv().await {
+            if matches!(e, EngineEvent::Core(ref k, Event::AssistantDone { .. }) if k.agent == PRIMARY) {
+                break;
+            }
+        }
+    })
+    .await;
+    eprintln!("model={model} notify calls={} primary messages/notices={wakes}", notify_calls.len());
+    assert!(root.join("summary.txt").is_file(), "summary.txt written");
+    assert_eq!(dismissed, 2, "both dismissed");
+    eng.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
