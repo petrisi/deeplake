@@ -51,6 +51,7 @@ Rules (validated by `deeplake skill validate <dir>`):
   - `requires-bins`: executables needed, comma-separated; `a|b` = either (`magick|convert`).
     `requires-bins-linux` / `requires-bins-windows` for OS-specific ones. `requires-env`:
     environment variables (keys) needed. Unmet requirements show as "needs X" in search and on load.
+  - `requires-tools`: agent tools the skill is for (`team`); agents without them get no hint.
   - `verified-linux` / `verified-windows`: date the skill was tested on that OS, or `no`. When any
     `verified-*` key is present and the current OS's is missing or `no`, the agent is told to
     check commands before relying on them.

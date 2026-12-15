@@ -164,7 +164,7 @@ fn base_core_config(cfg: &config::Config, model: &str, effort: Option<String>, c
         sessions_dir,
         resume: None,
         effort,
-        compact_at: cfg.compact_at.unwrap_or(160_000),
+        compact_at: cfg.compact_at.unwrap_or(400_000),
         keep_recent_tokens: cfg.keep_recent_tokens.unwrap_or(20_000),
         cache_ttl_secs: cfg.cache_ttl_secs.unwrap_or(1200),
         parallel_tools: cfg.parallel_tools.unwrap_or(true),

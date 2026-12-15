@@ -64,6 +64,13 @@ pub struct Skill {
     pub unverified: bool,
 }
 
+impl Skill {
+    /// Tools the agent must have for this skill to be suggested (`requires-tools`, comma list).
+    pub fn requires_tools(&self) -> Vec<String> {
+        list(&self.metadata, "requires-tools")
+    }
+}
+
 /// Current OS as used in skill metadata and platform files: linux, windows, macos.
 pub fn os() -> &'static str {
     std::env::consts::OS

@@ -1551,6 +1551,13 @@ impl Agent {
         true
     }
 
+    /// The skill's `requires-tools` are all tools of this agent.
+    fn has_required_tools(&self, s: &dl_skills::Skill) -> bool {
+        s.requires_tools().iter().all(|t| {
+            tools::definitions(self.cfg.shell).iter().any(|d| &d.name == t) || self.cfg.pool.as_ref().is_some_and(|p| p.handles(t))
+        })
+    }
+
     /// Turn start: suggest skills matching the user's request (rules in `hints`).
     fn skill_hints(&mut self, text: &str) {
         let (Some(min_bm25), Some(lib)) = (self.cfg.skill_hint_min_score, self.library.clone()) else { return };
@@ -1558,7 +1565,9 @@ impl Agent {
             return;
         }
         let q: String = text.chars().take(600).collect();
-        let loaded: Vec<String> = skills::active_from_log(&self.log.entries).into_iter().map(|l| l.name).collect();
+        let mut loaded: Vec<String> = skills::active_from_log(&self.log.entries).into_iter().map(|l| l.name).collect();
+        // Skills needing tools this agent lacks (`requires-tools`, e.g. team) are never hinted.
+        loaded.extend(lib.skills.iter().filter(|s| !self.has_required_tools(s)).map(|s| s.name.clone()));
         let emb = self.embedder().filter(|_| lib.has_vectors());
         let qvec = emb.as_ref().and_then(|e| embeddings::query_vec(e, &q));
         if let (Some(e), None) = (&emb, &self.generic_task_vecs) {
@@ -2674,6 +2683,19 @@ mod tests {
         h.commands.send(Command::Submit("apply it".into())).unwrap();
         let evs = collect_until_idle(&mut h, 0).await;
         assert!(hints(&evs).is_empty(), "no hint for a short follow-up");
+    }
+
+    #[tokio::test]
+    async fn no_hint_for_skill_needing_a_missing_tool() {
+        static LEAD: &[(&str, &str)] = &[("lead-team", "---\nname: lead-team\ndescription: Lead a team of agents.\nmetadata:\n  requires-tools: team\n---\nBody")];
+        let mut c = cfg();
+        c.skills = Some(Arc::new(dl_skills::Library::load(LEAD, &[])));
+        c.skill_hint_min_score = Some(8.0);
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let mut h = spawn(p, c);
+        h.commands.send(Command::Submit("please review the lead-team skill".into())).unwrap();
+        let evs = collect_until_idle(&mut h, 1).await;
+        assert!(!evs.iter().any(|e| matches!(e, Event::SkillHint(_))), "no team tool, no hint");
     }
 
     #[tokio::test]

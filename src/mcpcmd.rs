@@ -14,6 +14,7 @@ use std::time::Duration;
 #[derive(Subcommand)]
 pub enum McpCmd {
     /// List configured servers (reads mcp.json only; contacts no server).
+    #[command(visible_alias = "list")]
     Servers {
         #[arg(long)]
         json: bool,
