@@ -936,20 +936,8 @@ impl Shell {
 
     /// (cost USD, tokens in+out, cached share %)
     fn agent_usage(&self, k: &AgentKey) -> (f64, u64, u64) {
-        let share = |u: &dl_provider::Usage| (u.prompt_tokens + u.completion_tokens, u.cached_tokens * 100 / u.prompt_tokens.max(1));
-        if let Some(v) = self.views.get(k) {
-            let (t, c) = share(v.usage_total());
-            return (v.cost(), t, c);
-        }
-        // Dismissed agents have no view after a restart: their saved totals.
-        let saved = self.snapshot.projects.iter().find(|p| p.id == k.project).and_then(|p| p.agents.iter().find(|a| a.name == k.agent && a.usage.is_some()));
-        match saved.and_then(|a| a.usage.as_ref()) {
-            Some(u) => {
-                let (t, c) = share(&u.tokens);
-                (u.cost, t, c)
-            }
-            None => (0.0, 0, 0),
-        }
+        let saved = self.snapshot.projects.iter().find(|p| p.id == k.project).and_then(|p| p.agents.iter().find(|a| a.name == k.agent && a.usage.is_some())).and_then(|a| a.usage.as_ref());
+        usage_row(self.views.get(k).map(|v| (v.cost(), v.usage_total())), saved)
     }
 
     fn draw_projects(&self, f: &mut Frame, area: Rect) {
@@ -1283,8 +1271,30 @@ impl Shell {
     }
 }
 
+/// (cost USD, tokens in+out, cached share %): saved totals of a dismissed agent win over its
+/// view, which is empty after a restart.
+fn usage_row(live: Option<(f64, &dl_provider::Usage)>, saved: Option<&dl_engine::SavedUsage>) -> (f64, u64, u64) {
+    let (cost, u) = match (saved, live) {
+        (Some(s), _) => (s.cost, &s.tokens),
+        (None, Some((c, u))) => (c, u),
+        (None, None) => return (0.0, 0, 0),
+    };
+    (cost, u.prompt_tokens + u.completion_tokens, u.cached_tokens * 100 / u.prompt_tokens.max(1))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dismissed_usage_comes_from_saved_totals() {
+        let empty = dl_provider::Usage::default();
+        let saved = dl_engine::SavedUsage { tokens: dl_provider::Usage { prompt_tokens: 1000, completion_tokens: 200, cached_tokens: 500, reasoning_tokens: 0 }, cost: 0.65 };
+        assert_eq!(super::usage_row(Some((0.0, &empty)), Some(&saved)), (0.65, 1200, 50));
+        assert_eq!(super::usage_row(None, Some(&saved)), (0.65, 1200, 50));
+        let live = dl_provider::Usage { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 0, reasoning_tokens: 0 };
+        assert_eq!(super::usage_row(Some((0.1, &live)), None), (0.1, 110, 0));
+        assert_eq!(super::usage_row(None, None), (0.0, 0, 0));
+    }
+
     use super::*;
     use crossterm::event::KeyEventState;
     use dl_core::CoreConfig;
