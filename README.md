@@ -30,7 +30,7 @@ keep running in the background while another one is shown. State is saved; deepl
 
 | Key | Action |
 |---|---|
-| n / r / d | new / rename / delete project (projects screen; delete keeps the folder) |
+| n / r / d | new / rename / delete project (projects screen; delete keeps the folder; new sets the primary's model and effort) |
 | Enter / Esc | open / back |
 | F5 / F6 | projects / agents of this project (in a session: the session list) |
 | F7 / F8 | previous / next agent (or running session) |

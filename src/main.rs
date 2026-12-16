@@ -427,9 +427,9 @@ async fn real_main() -> anyhow::Result<()> {
                 }
             }
             let cfg = Arc::new(s.cfg);
-            let factory = project_factory(cfg, model.clone(), effort, cli.mock, sessions_dir.clone());
+            let factory = project_factory(cfg, model.clone(), effort.clone(), cli.mock, sessions_dir.clone());
             let (engine, events) = dl_engine::start(provider, factory, store);
-            let opts = dl_tui::shell::ShellOpts { model, provider: name, base_dir, paths, balance: Some(brx), launch_dir, sessions_dir, resume };
+            let opts = dl_tui::shell::ShellOpts { model, provider: name, base_dir, paths, balance: Some(brx), launch_dir, sessions_dir, resume, effort };
             dl_tui::run_projects(engine, events, opts).await
         }
     }

@@ -204,6 +204,23 @@ async fn spawn_with_folder_model_and_effort() {
 }
 
 #[tokio::test]
+async fn primary_model_and_effort_at_creation() {
+    let dir = std::env::temp_dir().join(format!("dl-engine-{}", dl_core::log::new_id()));
+    let (eng, mut rx) = start(&dir);
+    let err = eng.create_project_with("G", dir.join("g"), "hi", None, Some("xhigh".into())).await.unwrap_err();
+    assert!(err.contains("unknown effort"), "{err}");
+    let id = eng.create_project_with("F", dir.join("p"), "hi", Some("flash".into()), Some("low".into())).await.unwrap();
+    let saved = Store::new(dir.join("ws")).load_projects();
+    let p = saved.iter().find(|p| p.id == id).unwrap();
+    assert!(!saved.iter().any(|p| p.name == "G"));
+    let primary = p.agents.iter().find(|a| a.name == PRIMARY).unwrap();
+    assert_eq!((primary.model.as_deref(), primary.effort.as_deref()), (Some("deepseek-flash"), Some("low")));
+    eng.shutdown();
+    wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn standalone_sessions() {
     let dir = std::env::temp_dir().join(format!("dl-engine-{}", dl_core::log::new_id()));
     let (eng, mut rx) = start(&dir);

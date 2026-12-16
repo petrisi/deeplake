@@ -100,7 +100,7 @@ pub struct AgentSpec {
 pub type ConfigFactory = Arc<dyn Fn(&AgentSpec) -> CoreConfig + Send + Sync>;
 
 pub(crate) enum Req {
-    CreateProject { name: String, root: PathBuf, task: String, reply: oneshot::Sender<Result<String, String>> },
+    CreateProject { name: String, root: PathBuf, task: String, model: Option<String>, effort: Option<String>, reply: oneshot::Sender<Result<String, String>> },
     Spawn { project: String, name: String, task: String, folder: Option<String>, model: Option<String>, effort: Option<String>, reply: oneshot::Sender<Result<String, String>> },
     Dismiss { project: String, name: String, reply: oneshot::Sender<Result<String, String>> },
     Message { from: AgentKey, to: Vec<String>, text: String, reply: oneshot::Sender<Result<String, String>> },
@@ -152,7 +152,12 @@ impl EngineHandle {
 
     /// Create a project folder (if missing) and start its primary agent with `task`.
     pub async fn create_project(&self, name: &str, root: PathBuf, task: &str) -> Result<String, String> {
-        self.ask(|reply| Req::CreateProject { name: name.into(), root, task: task.into(), reply }).await
+        self.create_project_with(name, root, task, None, None).await
+    }
+
+    /// A new project whose primary runs on `model` / `effort` (None: the defaults).
+    pub async fn create_project_with(&self, name: &str, root: PathBuf, task: &str, model: Option<String>, effort: Option<String>) -> Result<String, String> {
+        self.ask(|reply| Req::CreateProject { name: name.into(), root, task: task.into(), model, effort, reply }).await
     }
 
     /// The owner typed to an agent: it gets the message; the project's other agents get a notice.
@@ -295,8 +300,8 @@ impl Engine {
 
     fn handle_req(&mut self, req: Req) {
         match req {
-            Req::CreateProject { name, root, task, reply } => {
-                let _ = reply.send(self.create_project(name, root, task));
+            Req::CreateProject { name, root, task, model, effort, reply } => {
+                let _ = reply.send(self.create_project(name, root, task, model, effort));
             }
             Req::Spawn { project, name, task, folder, model, effort, reply } => {
                 let _ = reply.send(self.spawn_worker(&project, name, task, folder, model, effort));
@@ -436,7 +441,7 @@ impl Engine {
         self.changed();
     }
 
-    fn create_project(&mut self, name: String, root: PathBuf, task: String) -> Result<String, String> {
+    fn create_project(&mut self, name: String, root: PathBuf, task: String, model: Option<String>, effort: Option<String>) -> Result<String, String> {
         let name = name.trim().to_string();
         if name.is_empty() {
             return Err("a project needs a name".into());
@@ -444,6 +449,14 @@ impl Engine {
         if task.trim().is_empty() {
             return Err("a project needs a first task for its primary agent".into());
         }
+        let model = match model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()) {
+            None => None,
+            Some(m) => Some(resolve_model(&m)?),
+        };
+        let effort = match effort.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()) {
+            None => None,
+            Some(e) => Some(check_effort(&e, model.as_deref())?),
+        };
         std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
         let root = std::fs::canonicalize(&root).map(plain_path).unwrap_or(root);
         let id = store::project_id(&name);
@@ -452,7 +465,7 @@ impl Engine {
             name,
             root: root.clone(),
             created: now(),
-            agents: vec![AgentRecord { name: PRIMARY.into(), role: Role::Primary, task: task.clone(), session: None, created: now(), dismissed: false, folder: None, model: None, effort: None }],
+            agents: vec![AgentRecord { name: PRIMARY.into(), role: Role::Primary, task: task.clone(), session: None, created: now(), dismissed: false, folder: None, model, effort }],
         };
         self.store.save_project(&file).map_err(|e| e.to_string())?;
         if let Some(base) = root.parent() {

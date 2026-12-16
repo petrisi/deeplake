@@ -30,6 +30,8 @@ pub struct ShellOpts {
     pub sessions_dir: Option<PathBuf>,
     /// Open this session at start: (folder, log).
     pub resume: Option<(PathBuf, PathBuf)>,
+    /// Configured reasoning effort (None: the model's default).
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,10 +43,49 @@ pub enum Screen {
     Agent(AgentKey),
 }
 
+/// A fixed list of values; `value` is None while the default is chosen.
+struct Choice {
+    items: Vec<String>,
+    sel: usize,
+    default: usize,
+}
+
+impl Choice {
+    fn new(items: Vec<String>, default: &str) -> Self {
+        let mut items = items;
+        let d = match items.iter().position(|i| i == default) {
+            Some(d) => d,
+            None => {
+                items.insert(0, default.to_string());
+                0
+            }
+        };
+        Self { items, sel: d, default: d }
+    }
+
+    fn step(&mut self, back: bool) {
+        let n = self.items.len();
+        self.sel = if back { (self.sel + n - 1) % n } else { (self.sel + 1) % n };
+    }
+
+    fn value(&self) -> Option<String> {
+        (self.sel != self.default).then(|| self.items[self.sel].clone())
+    }
+}
+
+const F_NAME: usize = 0;
+const F_FOLDER: usize = 1;
+const F_MODEL: usize = 2;
+const F_EFFORT: usize = 3;
+const F_TASK: usize = 4;
+const FIELDS: usize = 5;
+
 struct Form {
     name: Editor,
     folder: Editor,
     folder_edited: bool,
+    model: Choice,
+    effort: Choice,
     task: Editor,
     field: usize,
     error: Option<String>,
@@ -453,7 +494,17 @@ impl Shell {
             e
         };
         let folder = self.opts.base_dir.join(slug(name)).display().to_string();
-        self.form = Some(Form { name: field(name), folder: field(&folder), folder_edited: false, task: Editor::new(), field: if name.is_empty() { 0 } else { 2 }, error: None, busy: false });
+        let reg = dl_provider::models::registry();
+        let model = Choice::new(reg.models.iter().map(|m| m.id.clone()).collect(), &self.opts.model);
+        let mut efforts: Vec<String> = vec![];
+        for e in reg.models.iter().flat_map(|m| m.efforts.iter()) {
+            if !efforts.contains(e) {
+                efforts.push(e.clone());
+            }
+        }
+        let default_effort = self.opts.effort.clone().or_else(|| reg.lookup(&self.opts.model).and_then(|m| m.default_effort.clone())).unwrap_or_else(|| "high".into());
+        let effort = Choice::new(efforts, &default_effort);
+        self.form = Some(Form { name: field(name), folder: field(&folder), folder_edited: false, model, effort, task: Editor::new(), field: if name.is_empty() { F_NAME } else { F_TASK }, error: None, busy: false });
     }
 
     fn start_rename(&mut self) {
@@ -559,14 +610,15 @@ impl Shell {
                 let one_line = s.trim_end_matches(['\r', '\n']).replace("\r\n", " ").replace(['\r', '\n'], " ");
                 if let Some(f) = self.form.as_mut() {
                     match f.field {
-                        0 => f.name.insert_str(&one_line),
-                        1 => {
+                        F_NAME => f.name.insert_str(&one_line),
+                        F_FOLDER => {
                             f.folder.insert_str(&one_line);
                             f.folder_edited = true;
                         }
-                        _ => f.task.insert_str(&s),
+                        F_TASK => f.task.insert_str(&s),
+                        _ => {}
                     }
-                    if f.field == 0 && !f.folder_edited {
+                    if f.field == F_NAME && !f.folder_edited {
                         f.folder.set_text(&self.opts.base_dir.join(slug(&f.name.text())).display().to_string());
                     }
                 } else if let Some((_, e)) = self.rename.as_mut() {
@@ -736,27 +788,36 @@ impl Shell {
             return;
         }
         let field = f.field;
-        let ed = match field {
-            0 => &mut f.name,
-            1 => &mut f.folder,
-            _ => &mut f.task,
-        };
-        let before = ed.text();
-        if ed.edit_key(k, field == 2) {
-            if ed.text() != before {
-                match field {
-                    0 if !f.folder_edited => f.folder.set_text(&base.join(slug(&f.name.text())).display().to_string()),
-                    1 => f.folder_edited = true,
-                    _ => {}
-                }
+        if field == F_MODEL || field == F_EFFORT {
+            let c = if field == F_MODEL { &mut f.model } else { &mut f.effort };
+            match k.code {
+                KeyCode::Left => return c.step(true),
+                KeyCode::Right | KeyCode::Char(' ') => return c.step(false),
+                _ => {}
             }
-            return;
+        } else {
+            let ed = match field {
+                F_NAME => &mut f.name,
+                F_FOLDER => &mut f.folder,
+                _ => &mut f.task,
+            };
+            let before = ed.text();
+            if ed.edit_key(k, field == F_TASK) {
+                if ed.text() != before {
+                    match field {
+                        F_NAME if !f.folder_edited => f.folder.set_text(&base.join(slug(&f.name.text())).display().to_string()),
+                        F_FOLDER => f.folder_edited = true,
+                        _ => {}
+                    }
+                }
+                return;
+            }
         }
         match k.code {
             KeyCode::Esc => self.form = None,
-            KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 3,
-            KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 2) % 3,
-            KeyCode::Enter if f.field < 2 => f.field += 1,
+            KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % FIELDS,
+            KeyCode::BackTab | KeyCode::Up => f.field = (f.field + FIELDS - 1) % FIELDS,
+            KeyCode::Enter if f.field < F_TASK => f.field += 1,
             KeyCode::Enter => {
                 let folder_text = f.folder.text();
                 let folder = PathBuf::from(folder_text.trim());
@@ -768,9 +829,10 @@ impl Shell {
                 }
                 f.busy = true;
                 f.error = None;
+                let (model, effort) = (f.model.value(), f.effort.value());
                 let (engine, tx) = (self.engine.clone(), self.ui_tx.clone());
                 tokio::spawn(async move {
-                    let r = engine.create_project(&name, folder, &task).await;
+                    let r = engine.create_project_with(&name, folder, &task, model, effort).await;
                     let _ = tx.send(UiMsg::Created(r));
                 });
             }
@@ -1016,7 +1078,7 @@ impl Shell {
             .title(format!(" {} · {} ", p.name, p.root.display()));
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let mut lines = vec![Line::styled(format!("  {:<20} {:<12} {:<14} {:>8} {:>9} {:>6} {:>6}  {}", "agent", "role", "state", "cost", "tokens", "cached", "ctx", "task"), Style::default().fg(DIM))];
+        let mut lines = vec![Line::styled(format!("  {:<20} {:<15} {:<14} {:>8} {:>9} {:>6} {:>6}  {}", "agent", "role", "state", "cost", "tokens", "cached", "ctx", "task"), Style::default().fg(DIM))];
         for (i, k) in self.agents_of(project).iter().enumerate() {
             let a = p.agents.iter().find(|a| a.name == k.agent).unwrap();
             let sel = i == self.sel_agent;
@@ -1035,27 +1097,25 @@ impl Shell {
             };
             let (cost, tok, cached) = self.agent_usage(k);
             let ctx = self.views.get(k).map(|v| v.context()).filter(|(_, l)| *l > 0).map(|(u, l)| format!("{}%", u * 100 / l)).unwrap_or_default();
-            let role = match (a.role, a.model.as_deref()) {
-                (Role::Primary, _) => "primary".to_string(),
-                (_, m) => {
-                    let m = match m {
-                        Some("deepseek-flash") => "·fl",
-                        Some("deepseek-v4-pro") => "·pro",
-                        _ => "",
-                    };
-                    let e = match a.effort.as_deref() {
-                        Some("low") => "·lo",
-                        Some("max") => "·max",
-                        _ => "",
-                    };
-                    format!("agent{m}{e}")
-                }
+            // Model and effort only when chosen at creation or spawn.
+            let who = if a.role == Role::Primary { "primary" } else { "agent" };
+            let m = match a.model.as_deref() {
+                Some("deepseek-flash") => "·fl",
+                Some("deepseek-v4-pro") => "·pro",
+                _ => "",
             };
+            let e = match a.effort.as_deref() {
+                Some("low") => "·lo",
+                Some("high") => "·hi",
+                Some("max") => "·max",
+                _ => "",
+            };
+            let role = format!("{who}{m}{e}");
             let unseen = if self.unseen.contains(k) { "●" } else { " " };
             lines.push(Line::from(vec![
                 Span::styled(if sel { "▶" } else { " " }, base.fg(ACCENT)),
                 Span::styled(unseen, base.fg(OK)),
-                Span::styled(format!("{:<20} {:<12} ", one_line(&a.name, 20), role), base),
+                Span::styled(format!("{:<20} {:<15} ", one_line(&a.name, 20), role), base),
                 Span::styled(format!("{:<14}", st), base.fg(color)),
                 Span::styled(format!(" {:>8} {:>9} {:>5}% {:>6}  ", fmt_cost(cost), fmt_tokens(tok), cached, ctx), base),
                 Span::styled(if a.notify.is_empty() { String::new() } else { format!("⏳ {} · ", a.notify.join(" · ")) }, base.fg(WARN)),
@@ -1092,32 +1152,42 @@ impl Shell {
             if form.busy {
                 "creating…".to_string()
             } else {
-                format!("Tab/↑↓ field · ←→ Home End move · Enter next / create · {} newline in the task · Esc cancel · the folder is created if missing", crate::app::NEWLINE_KEYS)
+                format!("Tab/↑↓ field · ←→ move, or change model and effort · Enter next / create · {} newline in the task · Esc cancel · the folder is created if missing", crate::app::NEWLINE_KEYS)
             },
             Style::default().fg(DIM),
         ));
         let tail_h = tail.iter().map(|l| l.width().div_ceil(inner_w.max(1)).max(1)).sum::<usize>() as u16;
         // The popup takes about half the screen (3 task lines at 80x25); typed text grows it to
         // the screen height, then the task box scrolls.
-        let fixed = 6 + tail_h;
+        let fixed = 8 + tail_h;
         let max_h = area.height.saturating_sub(fixed + 2).max(1);
         let task_h = (area.height / 2).saturating_sub(fixed).max(task_lines.len() as u16).clamp(3, max_h.max(3)).min(area.height.saturating_sub(fixed).max(1));
-        let r = Self::centered(area, w, 6 + task_h + tail_h);
+        let r = Self::centered(area, w, fixed + task_h);
         f.render_widget(Clear, r);
         let block = Block::default().borders(Borders::ALL).border_type(BorderType::Double).border_style(Style::default().fg(ACCENT)).title(" New project ");
         let inner = block.inner(r);
         f.render_widget(block, r);
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(tail_h)])
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(tail_h),
+            ])
             .split(inner);
         const LABEL: u16 = 8;
-        for (i, label, ed) in [(0, "Name", &form.name), (1, "Folder", &form.folder)] {
+        let label_style = |i: usize| Style::default().fg(if form.field == i { ACCENT } else { DIM }).add_modifier(Modifier::BOLD);
+        for (i, label, ed) in [(F_NAME, "Name", &form.name), (F_FOLDER, "Folder", &form.folder)] {
             let active = form.field == i;
             let (text, cx) = ed.view_line(inner_w.saturating_sub(LABEL as usize + 1));
             f.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{label:<8}"), Style::default().fg(if active { ACCENT } else { DIM }).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("{label:<8}"), label_style(i)),
                     Span::styled(text, if active { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() }),
                 ])),
                 rows[i],
@@ -1126,15 +1196,32 @@ impl Shell {
                 f.set_cursor_position((rows[i].x + LABEL + cx as u16, rows[i].y));
             }
         }
-        f.render_widget(Paragraph::new(Line::styled("First task for the primary agent:", Style::default().fg(if form.field == 2 { ACCENT } else { DIM }))), rows[3]);
-        let h = rows[4].height as usize;
+        for (i, label, c) in [(F_MODEL, "Model", &form.model), (F_EFFORT, "Effort", &form.effort)] {
+            let active = form.field == i;
+            let mut spans = vec![Span::styled(format!("{label:<8}"), label_style(i))];
+            for (j, item) in c.items.iter().enumerate() {
+                let st = match (j == c.sel, active) {
+                    (true, true) => Style::default().fg(Color::Black).bg(ACCENT),
+                    (true, false) => Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    _ => Style::default().fg(DIM),
+                };
+                spans.push(Span::styled(format!(" {item} "), st));
+                if j == c.default {
+                    spans.push(Span::styled("(default)", Style::default().fg(DIM)));
+                }
+                spans.push(Span::raw(" "));
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)), rows[i]);
+        }
+        f.render_widget(Paragraph::new(Line::styled("First task for the primary agent:", label_style(F_TASK))), rows[5]);
+        let h = rows[6].height as usize;
         let top = task_cur.0.saturating_sub(h.saturating_sub(1));
         let visible: Vec<Line> = task_lines.iter().skip(top).take(h).map(|l| Line::raw(l.clone())).collect();
-        f.render_widget(Paragraph::new(visible), rows[4]);
-        if form.field == 2 && !form.busy {
-            f.set_cursor_position((rows[4].x + task_cur.1 as u16, rows[4].y + (task_cur.0 - top) as u16));
+        f.render_widget(Paragraph::new(visible), rows[6]);
+        if form.field == F_TASK && !form.busy {
+            f.set_cursor_position((rows[6].x + task_cur.1 as u16, rows[6].y + (task_cur.0 - top) as u16));
         }
-        f.render_widget(Paragraph::new(tail).wrap(Wrap { trim: false }), rows[5]);
+        f.render_widget(Paragraph::new(tail).wrap(Wrap { trim: false }), rows[7]);
     }
 
     fn draw_quit_confirm(&self, f: &mut Frame, area: Rect) {
@@ -1230,16 +1317,17 @@ mod tests {
         let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
         let (engine, _ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
         let (ui_tx, _ui) = mpsc::unbounded_channel();
-        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None };
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None, effort: None };
         let mut sh = Shell::new(engine, opts, ui_tx);
         sh.on_term(key(KeyCode::Char('n')));
         let small = form_height(&mut sh, 80, 25);
         let big = form_height(&mut sh, 80, 50);
-        assert!(small <= 13, "{small}");
+        assert!(small <= 15, "{small}");
         assert!(big >= small + 10, "{small} {big}");
         // Long text grows the box up to the screen, never past it.
-        sh.on_term(key(KeyCode::Tab));
-        sh.on_term(key(KeyCode::Tab));
+        for _ in 0..4 {
+            sh.on_term(key(KeyCode::Tab));
+        }
         for _ in 0..40 {
             typ(&mut sh, "line");
             sh.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)));
@@ -1317,7 +1405,7 @@ mod tests {
         let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
         let (engine, mut ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
         let (ui_tx, mut ui) = mpsc::unbounded_channel();
-        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None };
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None, effort: None };
         let mut sh = Shell::new(engine, opts, ui_tx);
         pump(&mut sh, &mut ev, &mut ui, "snapshot", |s| s.paused).await;
         assert!(screen(&mut sh).contains("No projects yet"));
@@ -1332,7 +1420,12 @@ mod tests {
         typ(&mut sh, "e");
         let sc = screen(&mut sh);
         assert!(sc.contains("New project") && sc.contains("Demo Report") && sc.contains("demo-report"), "{sc}");
+        assert!(sc.contains("Model") && sc.contains("Effort") && sc.contains("(default)"), "{sc}");
         sh.on_term(key(KeyCode::Enter));
+        sh.on_term(key(KeyCode::Enter));
+        // Model stays the default; effort high -> max.
+        sh.on_term(key(KeyCode::Enter));
+        sh.on_term(key(KeyCode::Right));
         sh.on_term(key(KeyCode::Enter));
         typ(&mut sh, "hello");
         sh.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)));
@@ -1345,6 +1438,9 @@ mod tests {
         sh.on_term(key(KeyCode::Enter));
         pump(&mut sh, &mut ev, &mut ui, "created", |s| matches!(s.screen, Screen::Agent(_)) && !s.snapshot.projects.is_empty()).await;
         assert!(dir.join("projects").join("demo-report").is_dir());
+        let saved = dl_engine::store::Store::new(dir.join("ws")).load_projects();
+        let primary = saved[0].agents.iter().find(|a| a.name == PRIMARY).unwrap();
+        assert_eq!((primary.model.as_deref(), primary.effort.as_deref()), (None, Some("max")));
         let sc = screen(&mut sh);
         assert!(sc.contains("Demo Report › primary") && sc.contains("PAUSED"), "{sc}");
 
@@ -1392,7 +1488,7 @@ mod tests {
         let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
         let (engine, mut ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
         let (ui_tx, mut ui) = mpsc::unbounded_channel();
-        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None };
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None, effort: None };
         let mut sh = Shell::new(engine, opts, ui_tx);
         pump(&mut sh, &mut ev, &mut ui, "snapshot", |s| s.sessions.is_some()).await;
         let sc = screen(&mut sh);
@@ -1428,7 +1524,7 @@ mod tests {
         let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
         let (engine, mut ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
         let (ui_tx, mut ui) = mpsc::unbounded_channel();
-        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None };
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None, effort: None };
         let mut sh = Shell::new(engine.clone(), opts, ui_tx);
         // Paused: the primary's first request is held, so it counts as busy.
         engine.create_project("Busy", dir.join("projects").join("busy"), "hello").await.unwrap();
