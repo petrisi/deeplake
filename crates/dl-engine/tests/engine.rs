@@ -121,6 +121,16 @@ async fn project_lifecycle() {
     eng.shutdown();
     wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
 
+    // w1's totals were saved when its core stopped. Drop them, as in a project from before
+    // they were saved: the restart scans the log once and stores them again.
+    let store = Store::new(dir.join("ws"));
+    let mut file = store.load_projects().into_iter().find(|p| p.id == id).unwrap();
+    let w1_rec = file.agents.iter_mut().find(|a| a.name == "w1").unwrap();
+    let saved = w1_rec.usage.take().expect("usage saved at dismissal");
+    assert!(saved.tokens.prompt_tokens > 0 && saved.cost >= 0.0, "{saved:?}");
+    assert_eq!(dl_engine::SavedUsage::from_log(w1_rec.session.as_ref().unwrap()).as_ref(), Some(&saved));
+    store.save_project(&file).unwrap();
+
     // Restart: the project comes back paused, with the primary resumed and w1 dismissed.
     let (eng2, mut rx2) = start(&dir);
     let snap = match wait_for(&mut rx2, "restored snapshot", |e| matches!(e, EngineEvent::Changed(_))).await {
@@ -131,6 +141,9 @@ async fn project_lifecycle() {
     assert_eq!(snap.len(), 1);
     let agents: Vec<(String, bool)> = snap[0].agents.iter().map(|a| (a.name.clone(), a.dismissed)).collect();
     assert_eq!(agents, vec![("primary".to_string(), false), ("w1".to_string(), true)]);
+    assert_eq!(snap[0].agents[1].usage.as_ref(), Some(&saved), "dismissed totals in the snapshot");
+    let file = store.load_projects().into_iter().find(|p| p.id == id).unwrap();
+    assert_eq!(file.agents.iter().find(|a| a.name == "w1").unwrap().usage.as_ref(), Some(&saved), "scan result stored");
     assert!(eng2.is_paused());
     wait_for(&mut rx2, "primary history", |e| matches!(e, EngineEvent::Core(k, Event::History(h)) if k.agent == PRIMARY && !h.is_empty())).await;
     // Restored agents stay idle: nothing continues by itself.

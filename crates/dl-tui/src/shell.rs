@@ -936,13 +936,20 @@ impl Shell {
 
     /// (cost USD, tokens in+out, cached share %)
     fn agent_usage(&self, k: &AgentKey) -> (f64, u64, u64) {
-        self.views
-            .get(k)
-            .map(|v| {
-                let u = v.usage_total();
-                (v.cost(), u.prompt_tokens + u.completion_tokens, u.cached_tokens * 100 / u.prompt_tokens.max(1))
-            })
-            .unwrap_or((0.0, 0, 0))
+        let share = |u: &dl_provider::Usage| (u.prompt_tokens + u.completion_tokens, u.cached_tokens * 100 / u.prompt_tokens.max(1));
+        if let Some(v) = self.views.get(k) {
+            let (t, c) = share(v.usage_total());
+            return (v.cost(), t, c);
+        }
+        // Dismissed agents have no view after a restart: their saved totals.
+        let saved = self.snapshot.projects.iter().find(|p| p.id == k.project).and_then(|p| p.agents.iter().find(|a| a.name == k.agent && a.usage.is_some()));
+        match saved.and_then(|a| a.usage.as_ref()) {
+            Some(u) => {
+                let (t, c) = share(&u.tokens);
+                (u.cost, t, c)
+            }
+            None => (0.0, 0, 0),
+        }
     }
 
     fn draw_projects(&self, f: &mut Frame, area: Rect) {

@@ -32,6 +32,33 @@ pub struct AgentRecord {
     /// Reasoning effort when it is not the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Final token totals and cost, saved once a dismissed agent has stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SavedUsage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedUsage {
+    #[serde(flatten)]
+    pub tokens: dl_provider::Usage,
+    /// USD.
+    pub cost: f64,
+}
+
+impl SavedUsage {
+    /// Totals from a session log's usage records; `None` if the log cannot be read.
+    pub fn from_log(path: &Path) -> Option<SavedUsage> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let reg = dl_provider::models::registry();
+        let mut u = SavedUsage::default();
+        for line in text.lines().filter(|l| l.starts_with(r#"{"type":"usage""#)) {
+            if let Ok(dl_core::log::Entry::Usage { model, usage, ts, .. }) = serde_json::from_str(line) {
+                u.tokens.add(&usage);
+                u.cost += reg.cost(&model, &usage, ts.unwrap_or_else(chrono::Utc::now));
+            }
+        }
+        Some(u)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,7 +176,7 @@ mod tests {
             name: "My Report!".into(),
             root: d.join("r"),
             created: "2026-12-15T10:00:00Z".into(),
-            agents: vec![AgentRecord { name: "primary".into(), role: Role::Primary, task: "t".into(), session: None, created: "x".into(), dismissed: false, folder: None, model: None, effort: None }],
+            agents: vec![AgentRecord { name: "primary".into(), role: Role::Primary, task: "t".into(), session: None, created: "x".into(), dismissed: false, folder: None, model: None, effort: None, usage: None }],
         };
         assert!(p.id.starts_with("my-report-"), "{}", p.id);
         s.save_project(&p).unwrap();

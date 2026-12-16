@@ -16,6 +16,7 @@ use dl_provider::gate::{Gate, GateControl};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+pub use store::SavedUsage;
 use store::{AgentRecord, ProjectFile, Store};
 use tokio::sync::{mpsc, oneshot};
 
@@ -74,6 +75,8 @@ pub struct AgentView {
     pub session: Option<PathBuf>,
     /// Pending wake-ups (primary): labels like "#2 timer 9 min".
     pub notify: Vec<String>,
+    /// Saved totals of a dismissed agent (no live core after a restart).
+    pub usage: Option<SavedUsage>,
 }
 
 /// What the application needs to build an agent's core.
@@ -382,6 +385,10 @@ impl Engine {
             Req::Ended { key } => {
                 if let Some(p) = self.projects.get_mut(&key.project) {
                     p.live.remove(&key.agent);
+                    if key.project != SESSIONS && save_dismissed_usage(&mut p.file, Some(&key.agent)) {
+                        let _ = self.store.save_project(&p.file);
+                        self.changed();
+                    }
                 }
                 self.handle.states.lock().unwrap().remove(&key);
             }
@@ -411,6 +418,7 @@ impl Engine {
                             effort: a.effort.clone(),
                             session: a.session.clone(),
                             notify: p.subs.get(&a.name).map(|v| v.iter().map(|s| s.label()).collect()).unwrap_or_default(),
+                            usage: a.usage.clone(),
                         })
                         .collect(),
                 })
@@ -425,7 +433,10 @@ impl Engine {
     fn restore(&mut self) {
         let sessions = ProjectFile { id: SESSIONS.into(), name: "Sessions".into(), root: PathBuf::new(), created: now(), agents: vec![] };
         self.projects.insert(SESSIONS.into(), Project { file: sessions, allow: Default::default(), live: BTreeMap::new(), subs: BTreeMap::new(), wakes: BTreeMap::new(), turn_start: BTreeMap::new(), last_end: BTreeMap::new(), last_msg: BTreeMap::new() });
-        for file in self.store.load_projects().into_iter().filter(|f| f.id != SESSIONS) {
+        for mut file in self.store.load_projects().into_iter().filter(|f| f.id != SESSIONS) {
+            if save_dismissed_usage(&mut file, None) {
+                let _ = self.store.save_project(&file);
+            }
             let id = file.id.clone();
             let agents: Vec<AgentRecord> = file.agents.iter().filter(|a| !a.dismissed).cloned().collect();
             self.projects.insert(id.clone(), Project { file, allow: Default::default(), live: BTreeMap::new(), subs: BTreeMap::new(), wakes: BTreeMap::new(), turn_start: BTreeMap::new(), last_end: BTreeMap::new(), last_msg: BTreeMap::new() });
@@ -465,7 +476,7 @@ impl Engine {
             name,
             root: root.clone(),
             created: now(),
-            agents: vec![AgentRecord { name: PRIMARY.into(), role: Role::Primary, task: task.clone(), session: None, created: now(), dismissed: false, folder: None, model, effort }],
+            agents: vec![AgentRecord { name: PRIMARY.into(), role: Role::Primary, task: task.clone(), session: None, created: now(), dismissed: false, folder: None, model, effort, usage: None }],
         };
         self.store.save_project(&file).map_err(|e| e.to_string())?;
         if let Some(base) = root.parent() {
@@ -511,7 +522,7 @@ impl Engine {
             return Err("`task` is required".into());
         }
         let detail = [folder.as_ref().map(|f| format!("in {}", f.display())), model.as_ref().map(|m| format!("on {m}")), effort.as_ref().map(|e| format!("effort {e}"))].into_iter().flatten().collect::<Vec<_>>().join(", ");
-        p.file.agents.push(AgentRecord { name: name.clone(), role: Role::Worker, task: task.clone(), session: None, created: now(), dismissed: false, folder, model, effort });
+        p.file.agents.push(AgentRecord { name: name.clone(), role: Role::Worker, task: task.clone(), session: None, created: now(), dismissed: false, folder, model, effort, usage: None });
         self.store.save_project(&p.file).map_err(|e| e.to_string())?;
         self.start_core(project, &name, Role::Worker, None, Some(task));
         self.changed();
@@ -526,10 +537,16 @@ impl Engine {
         let p = self.projects.get_mut(project).ok_or("no such project")?;
         let a = p.file.agents.iter_mut().find(|a| a.name == name && !a.dismissed).ok_or_else(|| format!("no active agent `{name}`"))?;
         a.dismissed = true;
-        self.store.save_project(&p.file).map_err(|e| e.to_string())?;
-        if let Some(l) = p.live.get(name) {
-            let _ = l.commands.send(Command::Shutdown);
+        // A running core saves its totals when it has stopped (Req::Ended).
+        match p.live.get(name) {
+            Some(l) => {
+                let _ = l.commands.send(Command::Shutdown);
+            }
+            None => {
+                save_dismissed_usage(&mut p.file, Some(name));
+            }
         }
+        self.store.save_project(&p.file).map_err(|e| e.to_string())?;
         // Wake-ups waiting for it stop waiting.
         for subs in p.subs.values_mut() {
             for s in subs.iter_mut() {
@@ -558,7 +575,7 @@ impl Engine {
             }
         }
         let n = (1..).map(|i| format!("s{i}")).find(|n| !p.file.agents.iter().any(|a| &a.name == n)).unwrap();
-        p.file.agents.push(AgentRecord { name: n.clone(), role: Role::Solo, task: String::new(), session: resume.clone(), created: now(), dismissed: false, folder: Some(folder), model: None, effort: None });
+        p.file.agents.push(AgentRecord { name: n.clone(), role: Role::Solo, task: String::new(), session: resume.clone(), created: now(), dismissed: false, folder: Some(folder), model: None, effort: None, usage: None });
         self.start_core(SESSIONS, &n, Role::Solo, resume, None);
         self.changed();
         Ok(n)
@@ -1022,6 +1039,18 @@ async fn forward(
     }
     let _ = (&mut core.task).await;
     let _ = engine.tx.send(Req::Ended { key });
+}
+
+/// Saves totals for dismissed agents that have none yet (only `name` when given). True if any changed.
+fn save_dismissed_usage(file: &mut ProjectFile, name: Option<&str>) -> bool {
+    let mut changed = false;
+    for a in file.agents.iter_mut().filter(|a| a.dismissed && a.usage.is_none() && name.is_none_or(|n| a.name == n)) {
+        if let Some(u) = a.session.as_deref().and_then(SavedUsage::from_log) {
+            a.usage = Some(u);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Model ids for `team spawn`: a registry id, or `flash` / `pro`.
