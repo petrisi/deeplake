@@ -1097,7 +1097,11 @@ impl Shell {
             Style::default().fg(DIM),
         ));
         let tail_h = tail.iter().map(|l| l.width().div_ceil(inner_w.max(1)).max(1)).sum::<usize>() as u16;
-        let task_h = (task_lines.len().clamp(3, 12) as u16).min(area.height.saturating_sub(6 + tail_h).max(1));
+        // The popup takes about half the screen (3 task lines at 80x25); typed text grows it to
+        // the screen height, then the task box scrolls.
+        let fixed = 6 + tail_h;
+        let max_h = area.height.saturating_sub(fixed + 2).max(1);
+        let task_h = (area.height / 2).saturating_sub(fixed).max(task_lines.len() as u16).clamp(3, max_h.max(3)).min(area.height.saturating_sub(fixed).max(1));
         let r = Self::centered(area, w, 6 + task_h + tail_h);
         f.render_widget(Clear, r);
         let block = Block::default().borders(Borders::ALL).border_type(BorderType::Double).border_style(Style::default().fg(ACCENT)).title(" New project ");
@@ -1207,6 +1211,42 @@ mod tests {
         for c in s.chars() {
             sh.on_term(key(KeyCode::Char(c)));
         }
+    }
+
+    /// Height of the New project popup at a terminal size.
+    fn form_height(sh: &mut Shell, w: u16, h: u16) -> usize {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| sh.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
+        let top = rows.iter().position(|r| r.contains("New project")).unwrap();
+        let bottom = rows.iter().rposition(|r| r.contains('╚')).unwrap();
+        bottom - top + 1
+    }
+
+    #[tokio::test]
+    async fn new_project_popup_grows_with_the_terminal() {
+        let dir = std::env::temp_dir().join(format!("dl-shell-{}", dl_core::log::new_id()));
+        let p = Arc::new(dl_provider::mock::MockProvider { delay: Duration::from_millis(1) });
+        let (engine, _ev) = dl_engine::start(p, factory(), dl_engine::store::Store::new(dir.join("ws")));
+        let (ui_tx, _ui) = mpsc::unbounded_channel();
+        let opts = ShellOpts { model: "mock".into(), provider: "mock".into(), base_dir: dir.join("projects"), paths: None, balance: None, launch_dir: dir.clone(), sessions_dir: None, resume: None };
+        let mut sh = Shell::new(engine, opts, ui_tx);
+        sh.on_term(key(KeyCode::Char('n')));
+        let small = form_height(&mut sh, 80, 25);
+        let big = form_height(&mut sh, 80, 50);
+        assert!(small <= 13, "{small}");
+        assert!(big >= small + 10, "{small} {big}");
+        // Long text grows the box up to the screen, never past it.
+        sh.on_term(key(KeyCode::Tab));
+        sh.on_term(key(KeyCode::Tab));
+        for _ in 0..40 {
+            typ(&mut sh, "line");
+            sh.on_term(TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)));
+        }
+        let full = form_height(&mut sh, 80, 25);
+        assert!(full > small && full <= 24, "{full}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn screen(sh: &mut Shell) -> String {
