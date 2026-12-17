@@ -58,6 +58,9 @@ pub enum Command {
     /// Internal: replace the skill library (e.g. once embeddings are attached).
     SwapLibrary(Arc<dl_skills::Library>),
     Shutdown,
+    /// Stop after the current step (a model response and the tools it asked for); a step that
+    /// has not produced output yet is not started. `reason` goes to the log.
+    Finish(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -933,6 +936,10 @@ impl Agent {
                 self.shutdown = true;
                 return Busy::Cancel;
             }
+            Command::Finish(reason) => {
+                self.shutdown = true;
+                self.record(Entry::Note { text: reason });
+            }
         }
         Busy::Continue
     }
@@ -980,7 +987,7 @@ impl Agent {
                     return;
                 }
             }
-            if !self.maybe_compact().await {
+            if !self.maybe_compact().await || self.shutdown {
                 return;
             }
             let step = self.request().await;
@@ -1125,6 +1132,8 @@ impl Agent {
         let mut usage = None;
         let mut interrupted = false;
         let mut failed = None;
+        // Finish before any output (e.g. waiting at the pause gate): the step is not started.
+        let (mut received, mut not_started) = (false, false);
 
         enum Sel {
             Ev(Option<Result<StreamEvent, dl_provider::ProviderError>>),
@@ -1135,6 +1144,7 @@ impl Agent {
                 ev = rx.recv() => Sel::Ev(ev),
                 cmd = self.cmd_rx.recv() => Sel::Cmd(cmd),
             };
+            received |= matches!(sel, Sel::Ev(Some(Ok(_))));
             match sel {
                 Sel::Ev(None) => break,
                 Sel::Ev(Some(Err(e))) => {
@@ -1175,14 +1185,23 @@ impl Agent {
                     break;
                 }
                 Sel::Cmd(Some(cmd)) => {
+                    let finish = matches!(cmd, Command::Finish(_));
                     if let Busy::Cancel = self.handle(cmd) {
                         interrupted = true;
+                        break;
+                    }
+                    if finish && !received {
+                        not_started = true;
                         break;
                     }
                 }
             }
         }
         drop(rx); // aborts the HTTP request if still running
+        if not_started {
+            self.emit(Event::AssistantDone { interrupted: false });
+            return Step::Interrupted;
+        }
 
         let tool_calls: Vec<ToolCall> = if interrupted || failed.is_some() {
             vec![]
@@ -3042,6 +3061,65 @@ mod tests {
         assert!(updates.iter().any(|e| matches!(e, Event::JobUpdate(j) if j.status == jobs::JobStatus::Done(0))));
         assert!(std::fs::read_to_string(dir.join("job-1.log")).unwrap().contains("built"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn events_until_exit(h: &mut CoreHandle) -> Vec<Event> {
+        let mut out = vec![];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), h.events.recv()).await {
+                Ok(Some(Event::Exited)) | Ok(None) => return out,
+                Ok(Some(e)) => out.push(e),
+                Err(_) => panic!("core did not exit: {out:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_completes_the_current_step() {
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(50) });
+        let mut h = spawn(p, cfg());
+        h.commands.send(Command::Submit("hello".into())).unwrap();
+        while !matches!(h.events.recv().await, Some(Event::ReasoningDelta(_))) {}
+        h.commands.send(Command::Finish("dismissed".into())).unwrap();
+        let evs = events_until_exit(&mut h).await;
+        assert!(evs.iter().any(|e| matches!(e, Event::AssistantDone { interrupted: false })), "{evs:?}");
+        assert!(!evs.iter().any(|e| matches!(e, Event::AssistantDone { interrupted: true })), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(_))), "the reply was streamed to the end");
+    }
+
+    #[tokio::test]
+    async fn finish_lets_a_running_tool_complete() {
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let mut h = spawn(p, cfg());
+        let cmd = if cfg!(windows) { "Start-Sleep -Milliseconds 800; 'tool done'" } else { "sleep 0.8; echo 'tool done'" };
+        h.commands.send(Command::Submit(format!("call-tool shell {}", serde_json::json!({ "command": cmd })))).unwrap();
+        while !matches!(h.events.recv().await, Some(Event::ToolStarted { .. })) {}
+        h.commands.send(Command::Finish("dismissed".into())).unwrap();
+        let evs = events_until_exit(&mut h).await;
+        assert!(evs.iter().any(|e| matches!(e, Event::ToolFinished { output, is_error: false, .. } if output.contains("tool done"))), "{evs:?}");
+        assert!(!evs.iter().any(|e| matches!(e, Event::AssistantDone { .. })), "no model call after the tool: {evs:?}");
+    }
+
+    #[tokio::test]
+    async fn finish_while_idle_exits() {
+        let mut h = spawn(Arc::new(MockProvider::default()), cfg());
+        h.commands.send(Command::Finish("dismissed".into())).unwrap();
+        events_until_exit(&mut h).await;
+    }
+
+    #[tokio::test]
+    async fn finish_before_output_does_not_start_the_step() {
+        // Paused gate: the request waits and has produced nothing yet.
+        let (gated, ctl) = dl_provider::gate::Gate::new(Arc::new(MockProvider::default()), true);
+        let mut h = spawn(Arc::new(gated), cfg());
+        h.commands.send(Command::Submit("hello".into())).unwrap();
+        while ctl.waiting() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.commands.send(Command::Finish("dismissed".into())).unwrap();
+        let evs = events_until_exit(&mut h).await;
+        assert!(!evs.iter().any(|e| matches!(e, Event::TextDelta(_) | Event::ReasoningDelta(_) | Event::AssistantDone { interrupted: true })), "{evs:?}");
+        assert_eq!(ctl.waiting(), 0, "the waiting request left the gate");
     }
 
     #[tokio::test]

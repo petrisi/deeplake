@@ -537,10 +537,11 @@ impl Engine {
         let p = self.projects.get_mut(project).ok_or("no such project")?;
         let a = p.file.agents.iter_mut().find(|a| a.name == name && !a.dismissed).ok_or_else(|| format!("no active agent `{name}`"))?;
         a.dismissed = true;
-        // A running core saves its totals when it has stopped (Req::Ended).
+        // A running core finishes its current step, then stops and saves its totals (Req::Ended).
+        let running = p.live.contains_key(name);
         match p.live.get(name) {
             Some(l) => {
-                let _ = l.commands.send(Command::Shutdown);
+                let _ = l.commands.send(Command::Finish("dismissed: stopping after the current step".into()));
             }
             None => {
                 save_dismissed_usage(&mut p.file, Some(name));
@@ -559,7 +560,7 @@ impl Engine {
         }
         p.subs.remove(name);
         self.changed();
-        Ok(format!("dismissed `{name}`"))
+        Ok(if running { format!("dismissed `{name}`; it finishes its current step, then stops") } else { format!("dismissed `{name}`") })
     }
 
     /// A standalone session (new, or resumed from its log) in `folder`.
