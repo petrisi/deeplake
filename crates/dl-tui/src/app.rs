@@ -1699,7 +1699,7 @@ impl App {
         let top = cursor.0.saturating_sub(h.saturating_sub(1));
         let text: Vec<Line> = if self.editor.is_empty() {
             vec![Line::styled(
-                if busy { "prompt — type to queue it for the agent's next step…" } else { "prompt — ask anything · !cmd runs a shell command · /help" },
+                if busy { "prompt — type to queue it for the agent's next step…" } else { "prompt — !cmd runs a shell command · /help" },
                 Style::default().fg(DIM),
             )]
         } else {
