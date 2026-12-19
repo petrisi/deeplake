@@ -1101,3 +1101,36 @@ async fn live_context_digest_is_cached() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// `read` on an SVG whose source is too long to be included: the answer is only in the picture.
+/// Flash sees it; pro gets the vision model's description.
+#[tokio::test]
+#[ignore]
+async fn live_read_svg() {
+    for model in [live_model(), vision_model()] {
+        let dir = std::env::temp_dir().join(format!("dl-svg-live-{}", dl_core::log::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin = |x: u32, fill: &str, label: &str| format!("<circle cx=\"{x}\" cy=\"60\" r=\"18\" fill=\"{fill}\"/><text x=\"{x}\" y=\"110\" font-size=\"14\" text-anchor=\"middle\">{label}</text>");
+        let body = [pin(60, "#d02020", "GND"), pin(140, "#2050d0", "BAT+"), pin(220, "#20a040", "DATA")].concat();
+        let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 280 130\"><!--{}-->{body}</svg>", "x".repeat(9000));
+        std::fs::write(dir.join("pins.svg"), svg).unwrap();
+        let mut cfg = digest_cfg(model.clone(), &dir, None);
+        cfg.memory = None;
+        let mut h = dl_core::spawn(provider(), cfg);
+        h.commands.send(Command::Submit("Look at pins.svg with the read tool, once. What colour is the pin labelled BAT+? Answer with one word.".into())).unwrap();
+        let (mut text, mut busy) = (String::new(), false);
+        while let Some(e) = h.events.recv().await {
+            match e {
+                Event::TextDelta(d) => text.push_str(&d),
+                Event::ToolFinished { output, .. } => eprintln!("  tool: {}", output.chars().take(200).collect::<String>()),
+                Event::State(AgentState::Idle) if busy => break,
+                Event::State(s) if s != AgentState::Idle => busy = true,
+                _ => {}
+            }
+        }
+        eprintln!("{model}: {text}");
+        assert!(text.to_lowercase().contains("blue"));
+        let _ = h.commands.send(Command::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

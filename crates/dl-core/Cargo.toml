@@ -17,6 +17,7 @@ dl-memory = { version = "0.1.0", path = "../dl-memory" }
 dl-provider = { version = "0.1.0", path = "../dl-provider" }
 dl-search = { version = "0.1.0", path = "../dl-search" }
 dl-skills = { version = "0.1.0", path = "../dl-skills" }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"
