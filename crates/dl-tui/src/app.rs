@@ -587,6 +587,10 @@ impl App {
         match ev {
             TermEvent::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             TermEvent::Paste(s) => {
+                // An open form gets it when the cursor is in one of its text fields.
+                if self.approvals.is_empty() && self.form.as_mut().is_some_and(|f| f.paste(&s)) {
+                    return;
+                }
                 // A dragged-in or pasted image path becomes an attachment instead of text.
                 let found = image_paths(&s);
                 if !found.is_empty() && found.len() == s.split_whitespace().count() {

@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Row {
@@ -239,6 +240,17 @@ impl Form {
         None
     }
 
+    /// Pasted text goes to the current text field (newlines become spaces). False: not on one.
+    pub fn paste(&mut self, s: &str) -> bool {
+        if !self.typing() {
+            return false;
+        }
+        for c in s.trim_end_matches(['\r', '\n']).replace("\r\n", " ").replace(['\r', '\n', '\t'], " ").chars() {
+            self.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        true
+    }
+
     fn text_of(p: &mut Page, row: Row) -> Option<&mut String> {
         match row {
             Row::Other => Some(&mut p.other),
@@ -257,6 +269,40 @@ impl Form {
         let rows = Self::rows(q);
         matches!(rows.get(self.pages[self.page].cursor), Some(Row::Other | Row::Field | Row::Note))
     }
+}
+
+/// Most lines of a text field shown at once.
+const BOX_LINES: usize = 3;
+
+/// A wrapped text field of `min` to `BOX_LINES` lines. Longer text shows its end while typing,
+/// else its start.
+fn text_box(prefix: &str, text: &str, cur: bool, hint: &str, min: usize, w: usize, st: Style) -> Vec<Line<'static>> {
+    let indent = prefix.width();
+    let caret = if cur { "▏" } else { "" };
+    let mut lines = wrap(&format!("{text}{caret}"), w.saturating_sub(indent + 1).max(1));
+    if lines.len() > BOX_LINES {
+        if cur {
+            lines.drain(..lines.len() - BOX_LINES);
+            lines[0].insert(0, '…');
+        } else {
+            lines.truncate(BOX_LINES);
+            lines[BOX_LINES - 1].push('…');
+        }
+    }
+    lines.resize(lines.len().max(min), String::new());
+    let mut st_box = st.bg(Color::Rgb(40, 44, 52));
+    if text.is_empty() && !cur {
+        lines[0] = hint.to_string();
+        st_box = st_box.fg(DIM);
+    }
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let pad = w.saturating_sub(indent + l.width());
+            Line::from(vec![Span::styled(if i == 0 { prefix.to_string() } else { " ".repeat(indent) }, st), Span::styled(format!("{l}{}", " ".repeat(pad)), st_box)])
+        })
+        .collect()
 }
 
 impl Form {
@@ -299,6 +345,7 @@ impl Form {
             let cur = ri == p.cursor;
             let pointer = if cur { "› " } else { "  " };
             let base = if cur { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+            let caret = if cur { "▏" } else { "" };
             let line = match row {
                 Row::Opt(o) => {
                     let opt = &q.options[*o];
@@ -325,12 +372,14 @@ impl Form {
                         (_, true) => "(•)",
                         _ => "( )",
                     };
-                    let caret = if cur { "▏" } else { "" };
-                    let hint = if p.other.is_empty() && !cur { Span::styled(" (type your own answer)", Style::default().fg(DIM)) } else { Span::raw("") };
-                    Line::from(vec![Span::styled(format!("{pointer}{mark} Other: {}{caret}", p.other), base), hint])
+                    out.extend(text_box(&format!("{pointer}{mark} Other: "), &p.other, cur, "(type your own answer)", 2, w, base));
+                    continue;
+                }
+                Row::Field if q.kind == Kind::Text => {
+                    out.extend(text_box(&format!("{pointer}▸ "), &p.field, cur, "", 2, w, base.fg(ACCENT)));
+                    continue;
                 }
                 Row::Field => {
-                    let caret = if cur { "▏" } else { "" };
                     let unit = if q.unit.is_empty() { String::new() } else { format!(" {}", q.unit) };
                     let range = match (q.min, q.max) {
                         (Some(a), Some(b)) => format!("  ({a}–{b})"),
@@ -344,9 +393,8 @@ impl Form {
                     ])
                 }
                 Row::Note => {
-                    let caret = if cur { "▏" } else { "" };
-                    let hint = if p.note.is_empty() && !cur { "(optional)" } else { "" };
-                    Line::from(vec![Span::styled(format!("{pointer}✎ note: {}{caret}", p.note), base.fg(DIM)), Span::styled(hint, Style::default().fg(DIM))])
+                    out.extend(text_box(&format!("{pointer}✎ note: "), &p.note, cur, "(optional)", 1, w, base.fg(DIM)));
+                    continue;
                 }
                 Row::Skip => Line::styled(format!("{pointer}⤼ skip: the agent decides"), base.fg(DIM)),
             };
@@ -443,6 +491,38 @@ mod tests {
         assert!(text.contains("q2: \"PLA\", \"Other: nylon\""), "{text}");
         assert!(text.contains("q3: 0.3 mm — note: \"tight printer\""), "{text}");
         assert!(text.contains("q4: skipped"), "{text}");
+    }
+
+    fn shown(f: &Form, w: usize) -> Vec<String> {
+        f.lines(w, 0).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn long_text_wraps_and_keeps_its_end_in_view() {
+        let mut f = form();
+        f.on_key(key(KeyCode::Down)); // Other
+        let height = f.lines(40, 0).len();
+        typ(&mut f, "one two three four five six seven");
+        let l = shown(&f, 40);
+        assert_eq!(l.len(), height, "two lines fit without growing: {l:?}");
+        assert!(l.iter().any(|x| x.contains("Other: one two")) && l.iter().any(|x| x.ends_with("seven▏")), "{l:?}");
+        typ(&mut f, &" and more words".repeat(8));
+        typ(&mut f, " END");
+        let l = shown(&f, 40);
+        assert_eq!(l.len(), height + 1, "three lines at most: {l:?}");
+        assert!(l.iter().any(|x| x.contains("Other: …")) && l.iter().any(|x| x.contains("END▏")), "{l:?}");
+        assert!(l.iter().filter(|x| !x.contains('·')).skip(1).all(|x| x.width() <= 40), "{l:?}");
+        f.on_key(key(KeyCode::Down)); // elsewhere: the start is shown
+        assert!(shown(&f, 40).iter().any(|x| x.contains("Other: one two")));
+    }
+
+    #[test]
+    fn paste_goes_to_the_text_field() {
+        let mut f = form();
+        assert!(!f.paste("x"), "on an option");
+        f.on_key(key(KeyCode::Down));
+        assert!(f.paste("two\r\nlines\n"));
+        assert_eq!((f.pages[0].other.as_str(), f.pages[0].other_on), ("two lines", true));
     }
 
     #[test]
