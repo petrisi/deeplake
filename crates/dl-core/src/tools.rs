@@ -234,7 +234,7 @@ pub(crate) async fn run_shell(
     c.current_dir(&ctx.cwd);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     // Python writes to a pipe in the ANSI code page on Windows and fails on other characters.
-    if cfg!(windows) && std::env::var_os("PYTHONIOENCODING").is_none() {
+    if cfg!(windows) && ["PYTHONIOENCODING", "PYTHONUTF8"].iter().all(|k| std::env::var_os(k).is_none()) {
         c.env("PYTHONIOENCODING", "utf-8");
     }
     c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));

@@ -32,8 +32,19 @@ Treat memory as a strong lead, not ground truth: verify facts that could have ch
 
 ## Record what future sessions should know
 
+Pass the fact on standard input (`-`), quoted so that the shell does not change `$`, quotes or
+backticks in it:
+
 ```sh
-deeplake learn add '<one fact, 1-3 sentences>' --subject <host-or-tool>,<topic> [--host <host>] [--scope project]
+deeplake learn add - --subject <host-or-tool>,<topic> [--host <host>] [--scope project] <<'EOF'
+<one fact, 1-3 sentences>
+EOF
+```
+
+```powershell
+@'
+<one fact, 1-3 sentences>
+'@ | deeplake learn add - --subject <host-or-tool>,<topic> [--host <host>] [--scope project]
 ```
 
 Record a learning when you discover something durable and non-obvious:
@@ -44,14 +55,12 @@ Record a learning when you discover something durable and non-obvious:
 
 Rules:
 
-- Single quotes around the fact: in double quotes the shell expands `$` and backticks and changes
-  the text. An apostrophe inside is `''` in PowerShell, `'\''` in sh. Check the recorded fact.
 - One fact per learning, specific and self-contained (include names, paths, versions).
 - `--subject`: what the fact is about (hostnames, services, tools, project names).
 - `--host <name>` when the fact is about a specific machine (scope becomes `host`);
   `--scope project` when it only applies to the current project.
 - If `learn add` reports a similar learning, update it instead:
-  `deeplake learn add '<corrected fact>' --subject ... --update <id>`.
+  the same command with `--update <id>`.
 - When you confirm an existing learning still holds: `deeplake learn verify <id>`.
   Remove wrong ones: `deeplake learn rm <id>`.
 - Never record secrets, passwords, tokens or private keys.
