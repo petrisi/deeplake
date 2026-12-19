@@ -269,7 +269,7 @@ pub fn learn(cmd: LearnCmd, cfg: &Config) -> anyhow::Result<()> {
             if let Ok(mut m) = open(&p) {
                 let _ = m.refresh();
             }
-            println!("{} learning {}", if existing.is_some() { "Updated" } else { "Recorded" }, meta.id);
+            println!("{} learning {}: {fact}", if existing.is_some() { "Updated" } else { "Recorded" }, meta.id);
         }
         LearnCmd::Proposed => {
             let props = dl_memory::proposals::pending(&p.knowledge);

@@ -233,6 +233,10 @@ pub(crate) async fn run_shell(
     c.creation_flags(CREATE_NO_WINDOW);
     c.current_dir(&ctx.cwd);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // Python writes to a pipe in the ANSI code page on Windows and fails on other characters.
+    if cfg!(windows) && std::env::var_os("PYTHONIOENCODING").is_none() {
+        c.env("PYTHONIOENCODING", "utf-8");
+    }
     c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     #[cfg(unix)]
     c.process_group(0);
@@ -851,6 +855,14 @@ mod output_decoding_tests {
         let out = shell(cmd).await;
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.contains("a\n\u{FFFD}\nb\n"), "{:?}", out.output);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn python_output_is_utf8() {
+        let cmd = "if (Get-Command python -ErrorAction SilentlyContinue) { python -c 'print(chr(0x2248))' } else { [char]0x2248 }";
+        let o = shell(cmd).await;
+        assert!(!o.is_error && o.output.contains('\u{2248}'), "{}", o.output);
     }
 
     #[cfg(windows)]
