@@ -3083,6 +3083,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn digest_of_a_stored_log_uses_its_full_context() {
+        for (prompt, title, condensed) in [("hello", "From context", false), ("digest-malformed", "From log", true)] {
+            let d = std::env::temp_dir().join(format!("dl-digest-{}", new_id()));
+            let mut c = cfg();
+            c.sessions_dir = Some(d.join("sessions"));
+            let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+            let mut h = spawn(p.clone(), c);
+            h.commands.send(Command::Submit(prompt.into())).unwrap();
+            collect_until_idle(&mut h, 1).await;
+            h.commands.send(Command::Shutdown).unwrap();
+            events_until_exit(&mut h).await;
+            let info = dl_memory::read_session(&dl_memory::session_files(&d.join("sessions"))[0]).unwrap();
+            let r = digest::write(&*p, &info, &d.join("k")).await.unwrap();
+            assert_eq!((r.title.as_str(), r.condensed), (title, condensed));
+            assert_eq!(r.usage.unwrap().prompt_tokens, if condensed { 2000 } else { 1000 });
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[tokio::test]
     async fn unusable_context_digest_falls_back_to_the_log_once() {
         assert_eq!(digest_after("digest-malformed", Digests::Exit, Command::Shutdown).await, (Some("From log".into()), 2));
     }

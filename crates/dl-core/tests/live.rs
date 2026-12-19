@@ -1058,6 +1058,21 @@ async fn live_context_digest_of_real_logs() {
     assert!(bad.is_empty(), "fell back to the log: {bad:?}");
 }
 
+/// `deeplake history digest` on stored logs (DL_DIGEST_LOGS), into a temp folder.
+#[tokio::test]
+#[ignore]
+async fn live_digest_of_stored_logs() {
+    let Ok(logs) = std::env::var("DL_DIGEST_LOGS") else { return };
+    let dir = std::env::temp_dir().join(format!("dl-digest-{}", dl_core::log::new_id()));
+    for src in logs.split(';') {
+        let info = dl_memory::read_session(std::path::Path::new(src)).unwrap();
+        let r = dl_core::digest::write(&*provider(), &info, &dir).await.unwrap();
+        eprintln!("{}: {} · {} · condensed: {}", info.id, r.title, dl_core::digest::describe_usage(&r.model, &r.usage.unwrap()), r.condensed);
+        assert!(!r.condensed);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A short session with tools, ended while the cache is warm: the digest comes from its own model.
 #[tokio::test]
 #[ignore]

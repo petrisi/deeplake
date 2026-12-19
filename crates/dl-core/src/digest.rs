@@ -36,6 +36,8 @@ pub struct DigestResult {
     pub title: String,
     pub model: String,
     pub usage: Option<Usage>,
+    /// Written from the condensed log: the full context gave no usable reply.
+    pub condensed: bool,
 }
 
 /// The last message of a session's own context, asking for its digest.
@@ -46,6 +48,24 @@ pub fn context_prompt() -> String {
          sessions search these digests to avoid redoing work, so capture what would save time later.\n\n{FORMAT}",
         crate::log::NOTICE
     )
+}
+
+/// Request for the digest of a session that is not running: its context rebuilt from the log.
+pub fn log_request(info: &SessionInfo) -> Result<ChatRequest, String> {
+    let reg = models::registry();
+    let model = reg.role("digest").ok_or("no `digest` role in the model registry")?.to_string();
+    let entries = crate::sessions::load_entries(&info.path).map_err(|e| format!("cannot read {}: {e}", info.path.display()))?;
+    let m = models::lookup(&model);
+    let mut messages = crate::log::project(&entries, INTRO);
+    crate::vision::prepare(&mut messages, m.map(|i| i.vision).unwrap_or(false), m.map(|i| i.tool_images).unwrap_or(true));
+    messages.push(Message::user(context_prompt()));
+    Ok(ChatRequest {
+        messages,
+        tools: vec![],
+        extra: reg.thinking_extra(&model, None),
+        replay_reasoning: m.map(|i| i.replay_reasoning).unwrap_or(true),
+        model,
+    })
 }
 
 /// Request for a digest written from the condensed log, without the session's context.
@@ -131,13 +151,23 @@ pub fn save(text: &str, model: &str, info: &SessionInfo, knowledge: &Path) -> Re
     Ok((path, meta.title))
 }
 
-/// Digest a session from its log with the `digest` role model.
+/// Digest a session from its log with the `digest` role model: its full context, or once the
+/// condensed log if that gives no usable reply.
 pub async fn write(provider: &dyn Provider, info: &SessionInfo, knowledge: &Path) -> Result<DigestResult, String> {
-    let req = transcript_request(info)?;
-    let model = req.model.clone();
-    let (text, usage) = run(provider, req).await;
-    let (path, title) = save(&text?, &model, info, knowledge)?;
-    Ok(DigestResult { path, title, model, usage })
+    let mut total: Option<Usage> = None;
+    let mut error = String::new();
+    for (req, condensed) in [(log_request(info)?, false), (transcript_request(info)?, true)] {
+        let model = req.model.clone();
+        let (text, usage) = run(provider, req).await;
+        if let Some(u) = &usage {
+            total.get_or_insert_with(Usage::default).add(u);
+        }
+        match text.and_then(|t| save(&t, &model, info, knowledge)) {
+            Ok((path, title)) => return Ok(DigestResult { path, title, model, usage: total, condensed }),
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
 }
 
 #[cfg(test)]
