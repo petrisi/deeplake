@@ -116,7 +116,8 @@ impl dl_core::pool::PoolPort for TeamPort {
 const ASK: &str = "When a decision is the owner's and the answer changes what you build (requirements with different \
      outcomes, scope, trade-offs, how the result will be used, anything costly or irreversible), ask with `ask` \
      before you commit to a plan: early, related questions batched in one call, with your recommendation. Do not \
-     ask what you can find out yourself or what has a sensible default: decide and state the assumption.";
+     ask what you can find out yourself. Decide alone, and state the assumption, when a wrong guess is cheap to \
+     correct; when it would mean redoing costly work, ask.";
 
 pub fn role_prompt(role: Role, name: &str, project: &str, root: &std::path::Path) -> String {
     match role {
