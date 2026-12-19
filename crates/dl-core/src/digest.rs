@@ -4,10 +4,10 @@ use dl_memory::{SessionInfo, files, redact::redact};
 use dl_provider::{ChatRequest, Message, Provider, StreamEvent, Usage, models};
 use std::path::{Path, PathBuf};
 
-pub const SYSTEM: &str = "You write the archival digest of one session of a coding and system-maintenance agent. \
-Future sessions search these digests to avoid redoing work, so capture what would save time later.
+const INTRO: &str = "You write the archival digest of one session of a coding and system-maintenance agent. \
+Future sessions search these digests to avoid redoing work, so capture what would save time later.";
 
-Output exactly this format:
+const FORMAT: &str = "Output exactly this format:
 
 TITLE: <specific one-line title, max 80 chars, e.g. \"Fix NFS stale handles on nas01 after export change\">
 TAGS: <5-10 lowercase comma-separated keywords: technologies, hosts, components, problem types>
@@ -34,7 +34,60 @@ omit pleasantries; write \"none\" for empty sections; under about 600 words. Nev
 pub struct DigestResult {
     pub path: PathBuf,
     pub title: String,
+    pub model: String,
     pub usage: Option<Usage>,
+}
+
+/// The last message of a session's own context, asking for its digest.
+pub fn context_prompt() -> String {
+    format!(
+        "{} This session is ending. Do not continue the work and do not call tools: your whole reply is the archival \
+         digest of this session, from its first message to its last, including what earlier summaries cover. Future \
+         sessions search these digests to avoid redoing work, so capture what would save time later.\n\n{FORMAT}",
+        crate::log::NOTICE
+    )
+}
+
+/// Request for a digest written from the condensed log, without the session's context.
+pub fn transcript_request(info: &SessionInfo) -> Result<ChatRequest, String> {
+    let reg = models::registry();
+    let model = reg.role("digest").ok_or("no `digest` role in the model registry")?.to_string();
+    let transcript = dl_memory::render_transcript(info, 160_000);
+    Ok(ChatRequest {
+        messages: vec![
+            Message::system(format!("{INTRO}\n\n{FORMAT}")),
+            Message::user(format!(
+                "Session {} in project {} (cwd {}), started {}.\n<transcript>\n{transcript}\n</transcript>\n\nWrite the digest now.",
+                info.id, info.project, info.cwd, info.started
+            )),
+        ],
+        tools: vec![],
+        extra: reg.thinking_extra(&model, None),
+        replay_reasoning: false,
+        model,
+    })
+}
+
+/// Reply text and token usage (also when the request failed part-way). Tool calls are ignored.
+pub async fn run(provider: &dyn Provider, req: ChatRequest) -> (Result<String, String>, Option<Usage>) {
+    let mut rx = provider.stream_chat(req);
+    let (mut text, mut usage) = (String::new(), None);
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            Ok(StreamEvent::TextDelta(d)) => text.push_str(&d),
+            Ok(StreamEvent::Usage(u)) => usage = Some(u),
+            Ok(_) => {}
+            Err(e) => return (Err(e.to_string()), usage),
+        }
+    }
+    (Ok(text), usage)
+}
+
+/// "44k tokens in (99% cached), 1.2k out, $0.002"
+pub fn describe_usage(model: &str, u: &Usage) -> String {
+    let k = |n: u64| if n < 1000 { n.to_string() } else if n < 10_000 { format!("{:.1}k", n as f64 / 1000.0) } else { format!("{}k", n / 1000) };
+    let cost = models::registry().cost(model, u, chrono::Utc::now());
+    format!("{} tokens in ({}% cached), {} out, ${cost:.3}", k(u.prompt_tokens), u.cached_tokens * 100 / u.prompt_tokens.max(1), k(u.completion_tokens))
 }
 
 /// Parse model output into (title, tags, body). Body must contain the required sections.
@@ -58,34 +111,9 @@ pub fn parse(out: &str) -> Option<(String, Vec<String>, String)> {
     Some((title.chars().take(100).collect(), tags, body))
 }
 
-/// Summarize a session with the `digest` role model and write `<knowledge>/digests/…`.
-pub async fn write(provider: &dyn Provider, info: &SessionInfo, knowledge: &Path) -> Result<DigestResult, String> {
-    let reg = models::registry();
-    let model = reg.role("digest").ok_or("no `digest` role in the model registry")?.to_string();
-    let transcript = dl_memory::render_transcript(info, 160_000);
-    let req = ChatRequest {
-        model: model.clone(),
-        messages: vec![
-            Message::system(SYSTEM),
-            Message::user(format!(
-                "Session {} in project {} (cwd {}), started {}.\n<transcript>\n{transcript}\n</transcript>\n\nWrite the digest now.",
-                info.id, info.project, info.cwd, info.started
-            )),
-        ],
-        tools: vec![],
-        extra: reg.thinking_extra(&model, None),
-        replay_reasoning: false,
-    };
-    let mut rx = provider.stream_chat(req);
-    let (mut text, mut usage) = (String::new(), None);
-    while let Some(ev) = rx.recv().await {
-        match ev.map_err(|e| e.to_string())? {
-            StreamEvent::TextDelta(d) => text.push_str(&d),
-            StreamEvent::Usage(u) => usage = Some(u),
-            _ => {}
-        }
-    }
-    let (title, tags, body) = parse(&text).ok_or_else(|| format!("digest output malformed: {:.120}", text.trim()))?;
+/// Parse a reply and write `<knowledge>/digests/…`. Returns the path and title.
+pub fn save(text: &str, model: &str, info: &SessionInfo, knowledge: &Path) -> Result<(PathBuf, String), String> {
+    let (title, tags, body) = parse(text).ok_or("the reply was not in the digest format")?;
     let meta = files::DigestMeta {
         session: info.id.clone(),
         title: redact(&title),
@@ -95,12 +123,21 @@ pub async fn write(provider: &dyn Provider, info: &SessionInfo, knowledge: &Path
         host: info.host.clone(),
         started: info.started.clone(),
         written: chrono::Utc::now().to_rfc3339(),
-        model,
+        model: model.to_string(),
         covered: info.turns,
         agent_name: info.agent_name.clone(),
     };
     let path = files::write_digest(knowledge, &meta, &redact(&body)).map_err(|e| e.to_string())?;
-    Ok(DigestResult { path, title: meta.title, usage })
+    Ok((path, meta.title))
+}
+
+/// Digest a session from its log with the `digest` role model.
+pub async fn write(provider: &dyn Provider, info: &SessionInfo, knowledge: &Path) -> Result<DigestResult, String> {
+    let req = transcript_request(info)?;
+    let model = req.model.clone();
+    let (text, usage) = run(provider, req).await;
+    let (path, title) = save(&text?, &model, info, knowledge)?;
+    Ok(DigestResult { path, title, model, usage })
 }
 
 #[cfg(test)]

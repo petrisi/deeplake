@@ -194,15 +194,14 @@ fn memory_config(cfg: &config::Config, mock: bool) -> dl_core::MemoryConfig {
     dl_core::MemoryConfig {
         sync: historycmd::sync_enabled(cfg, &paths),
         paths,
-        digests: cfg.digests.unwrap_or(true) && !mock,
-        idle_minutes: cfg.digest_idle_minutes.unwrap_or(10),
-        catch_up: cfg.digest_catch_up.unwrap_or(3),
+        digests: if cfg.digests.unwrap_or(true) && !mock { dl_core::Digests::Exit } else { dl_core::Digests::Off },
+        index: true,
         hint_min_score: if cfg.history_hints.unwrap_or(true) { Some(cfg.history_hint_min_score.unwrap_or(dl_core::HISTORY_HINT_BM25)) } else { None },
     }
 }
 
-/// Core settings per agent: primaries and standalone sessions keep memory (digests), workers
-/// don't; standalone sessions get one-shot subagents, as in qwenlake.
+/// Core settings per agent: primaries and standalone sessions have memory, workers only write a
+/// digest when dismissed; standalone sessions get one-shot subagents, as in qwenlake.
 fn project_factory(cfg: Arc<config::Config>, model: String, effort: Option<String>, mock: bool, sessions_dir: Option<std::path::PathBuf>) -> dl_engine::ConfigFactory {
     Arc::new(move |spec: &dl_engine::AgentSpec| {
         let reg = models::registry();
@@ -217,12 +216,18 @@ fn project_factory(cfg: Arc<config::Config>, model: String, effort: Option<Strin
             let sub = reg.role("subagent").unwrap_or(&m).to_string();
             c.subagent = Some(dl_core::subagent::SubagentConfig { max_parallel: subagent_parallel(&cfg, &sub), model: sub, max_steps: cfg.subagent_max_steps.unwrap_or(40) });
         }
-        if spec.role != dl_engine::Role::Worker && sessions_dir.is_some() {
+        if sessions_dir.is_some() {
             let mut mc = memory_config(&cfg, mock);
             if !spec.first_primary {
-                // One catch-up and knowledge sync per process.
-                mc.catch_up = 0;
+                // One knowledge sync per process.
                 mc.sync = false;
+            }
+            if spec.role == dl_engine::Role::Worker {
+                mc.index = false;
+                mc.hint_min_score = None;
+                if mc.digests == dl_core::Digests::Exit {
+                    mc.digests = dl_core::Digests::Finish;
+                }
             }
             c.memory = Some(mc);
         }

@@ -161,16 +161,24 @@ pub struct CoreConfig {
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
+/// When a session's digest is written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Digests {
+    Off,
+    /// When the core exits.
+    Exit,
+    /// Only after `Command::Finish` (a dismissed agent), not when deeplake quits.
+    Finish,
+}
+
 #[derive(Debug, Clone)]
 pub struct MemoryConfig {
     pub paths: dl_memory::Paths,
     /// Knowledge folder is a git repo: pull at start, commit + push after writing.
     pub sync: bool,
-    pub digests: bool,
-    /// Write the current session's digest after this many idle minutes.
-    pub idle_minutes: u64,
-    /// At start, digest up to this many earlier sessions that lack an up-to-date digest.
-    pub catch_up: usize,
+    pub digests: Digests,
+    /// Open the history index (hints, learnings).
+    pub index: bool,
     /// Minimum score for the session-start history hint; `None` disables hints.
     pub hint_min_score: Option<f32>,
 }
@@ -301,11 +309,9 @@ struct Agent {
     user_shell_cancel: CancellationToken,
     library: Option<Arc<dl_skills::Library>>,
     memory: Arc<std::sync::Mutex<Option<dl_memory::Memory>>>,
-    digested_turns: Arc<std::sync::atomic::AtomicUsize>,
-    digest_running: Arc<std::sync::atomic::AtomicBool>,
-    /// Turn count at the last failed digest: idle retries wait for new turns (a failing provider
-    /// would otherwise get the whole transcript again every idle period).
-    digest_failed_at: Arc<std::sync::atomic::AtomicUsize>,
+    digested_turns: usize,
+    /// Stopped by `Command::Finish`.
+    finishing: bool,
     history_hinted: bool,
     project: String,
     embedder: Arc<std::sync::RwLock<Option<Arc<dl_embed::Embedder>>>>,
@@ -391,9 +397,8 @@ impl Agent {
             user_shell_cancel: CancellationToken::new(),
             library,
             memory: Default::default(),
-            digested_turns: Default::default(),
-            digest_running: Default::default(),
-            digest_failed_at: Default::default(),
+            digested_turns: 0,
+            finishing: false,
             history_hinted: false,
             project: String::new(),
             embedder,
@@ -482,7 +487,7 @@ impl Agent {
             }
             if let Some(mc) = &self.cfg.memory {
                 if let Some(d) = dl_memory::files::find_digest(&mc.paths.knowledge, &self.log.id) {
-                    self.digested_turns.store(d.meta.covered, std::sync::atomic::Ordering::Relaxed);
+                    self.digested_turns = d.meta.covered;
                 }
             }
             self.start_memory();
@@ -526,7 +531,6 @@ impl Agent {
     }
 
     async fn main_loop(&mut self) {
-        let idle = self.cfg.memory.as_ref().filter(|m| m.digests).map(|m| std::time::Duration::from_secs(m.idle_minutes.max(1) * 60));
         while !self.shutdown {
             if (!self.queue.is_empty() || !self.job_queue.is_empty()) && !self.queue_paused {
                 self.busy = true;
@@ -542,18 +546,7 @@ impl Agent {
                 self.emit(Event::State(AgentState::Idle));
                 continue;
             }
-            let wait_digest = idle.filter(|_| self.needs_digest() && idle_retry_due(self.turns(), self.digest_failed_at.load(std::sync::atomic::Ordering::Relaxed)));
-            let cmd = match wait_digest {
-                Some(d) => match tokio::time::timeout(d, self.cmd_rx.recv()).await {
-                    Ok(c) => c,
-                    Err(_) => {
-                        self.spawn_session_digest();
-                        continue;
-                    }
-                },
-                None => self.cmd_rx.recv().await,
-            };
-            match cmd {
+            match self.cmd_rx.recv().await {
                 None => break,
                 Some(cmd) => {
                     if let Busy::Cancel = self.handle(cmd) {
@@ -574,18 +567,17 @@ impl Agent {
             .count()
     }
 
-    /// Digest due (any trigger): enough turns, more than the last digest covered, none running.
-    /// The idle trigger additionally needs `idle_retry_due`; the exit digest doesn't.
+    /// Enough turns, and more than the last digest covered.
     fn needs_digest(&self) -> bool {
         let t = self.turns();
-        self.cfg.memory.as_ref().is_some_and(|m| m.digests)
-            && self.log.path.is_some()
-            && t >= 2
-            && t > self.digested_turns.load(std::sync::atomic::Ordering::Relaxed)
-            && !self.digest_running.load(std::sync::atomic::Ordering::Relaxed)
+        let due = match self.cfg.memory.as_ref().map_or(Digests::Off, |m| m.digests) {
+            Digests::Off => false,
+            Digests::Exit => true,
+            Digests::Finish => self.finishing,
+        };
+        due && self.log.path.is_some() && t >= 2 && t > self.digested_turns
     }
 
-    /// Background: pull the knowledge repo, digest earlier sessions, open the history index.
     /// Lets `deeplake mcp` (a child of this agent's shell) ask this agent's user: a local
     /// endpoint whose address and token go into the child environment. Without approvals (no
     /// UI) there is none, and `deeplake mcp` refuses untrusted servers.
@@ -667,8 +659,8 @@ impl Agent {
             ),
         ]);
         self.start_approval_endpoint();
-        let Some(mc) = self.cfg.memory.clone() else { return };
-        let (provider, ev, mem, current) = (self.provider.clone(), self.ev.clone(), self.memory.clone(), self.log.id.clone());
+        let Some(mc) = self.cfg.memory.clone().filter(|m| m.index) else { return };
+        let (ev, mem) = (self.ev.clone(), self.memory.clone());
         tokio::spawn(async move {
             if mc.sync {
                 let k = mc.paths.knowledge.clone();
@@ -676,38 +668,9 @@ impl Agent {
                     let _ = ev.send(Event::Notice(format!("knowledge repo pull failed: {e}")));
                 }
             }
-            if mc.digests && mc.catch_up > 0 {
-                let (paths, cur) = (mc.paths.clone(), current.clone());
-                let need = tokio::task::spawn_blocking(move || {
-                    dl_memory::sessions_needing_digest(&paths, Some(&cur), std::time::Duration::from_secs(600), 2)
-                })
-                .await
-                .unwrap_or_default();
-                let mut written = vec![];
-                for info in need.into_iter().take(mc.catch_up) {
-                    match digest::write(&*provider, &info, &mc.paths.knowledge).await {
-                        Ok(r) => written.push(r.path),
-                        Err(e) => {
-                            let _ = ev.send(Event::Notice(format!("digest of earlier session {} failed: {e}", info.id)));
-                            break;
-                        }
-                    }
-                }
-                if !written.is_empty() {
-                    let _ = ev.send(Event::Notice(format!("wrote digests for {} earlier session(s)", written.len())));
-                    let n = dl_memory::proposals::pending(&mc.paths.knowledge).len();
-                    if n > 0 {
-                        let _ = ev.send(Event::Notice(format!("{n} proposed learning(s) from earlier sessions — /learnings to review")));
-                    }
-                    if mc.sync {
-                        let (k, n) = (mc.paths.knowledge.clone(), written.len());
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let refs: Vec<&std::path::Path> = written.iter().map(|p| p.as_path()).collect();
-                            dl_memory::sync::commit_push(&k, &refs, &format!("Add {n} session digest(s)"), true)
-                        })
-                        .await;
-                    }
-                }
+            let n = dl_memory::proposals::pending(&mc.paths.knowledge).len();
+            if n > 0 {
+                let _ = ev.send(Event::Notice(format!("{n} proposed learning(s) from earlier sessions — /learnings to review")));
             }
             let paths = mc.paths.clone();
             match tokio::task::spawn_blocking(move || dl_memory::Memory::open(paths)).await {
@@ -720,86 +683,80 @@ impl Agent {
         });
     }
 
-    /// Idle: write or refresh this session's digest in the background.
-    fn spawn_session_digest(&mut self) {
-        let (Some(mc), Some(path)) = (self.cfg.memory.clone(), self.log.path.clone()) else { return };
-        let (provider, ev, done, running, mem, emb, failed_at) = (
-            self.provider.clone(),
-            self.ev.clone(),
-            self.digested_turns.clone(),
-            self.digest_running.clone(),
-            self.memory.clone(),
-            self.embedder.clone(),
-            self.digest_failed_at.clone(),
-        );
-        running.store(true, std::sync::atomic::Ordering::Relaxed);
-        tokio::spawn(async move {
-            if let Some(info) = dl_memory::read_session(&path) {
-                match digest::write(&*provider, &info, &mc.paths.knowledge).await {
-                    Ok(r) => {
-                        done.store(info.turns, std::sync::atomic::Ordering::Relaxed);
-                        let _ = ev.send(Event::Notice(format!("session digest saved: {}", r.title)));
-                        let n = dl_memory::proposals::pending(&mc.paths.knowledge).iter().filter(|p| p.session == info.id).count();
-                        if n > 0 {
-                            let _ = ev.send(Event::Notice(format!("{n} proposed learning(s) from this session — /learnings to review")));
-                        }
-                        let k = mc.paths.knowledge.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if mc.sync {
-                                let _ = dl_memory::sync::commit_push(&k, &[r.path.as_path()], &format!("Add digest {}", info.id), false);
-                            }
-                            if let Some(m) = mem.lock().unwrap().as_mut() {
-                                let _ = m.refresh();
-                                if let Some(e) = emb.read().ok().and_then(|g| g.clone()) {
-                                    let _ = embeddings::attach_memory(m, &e);
-                                }
-                            }
-                        })
-                        .await;
-                    }
-                    Err(e) => {
-                        failed_at.store(info.turns, std::sync::atomic::Ordering::Relaxed);
-                        let _ = ev.send(Event::Notice(format!("session digest failed: {e}")));
-                    }
-                }
-            }
-            running.store(false, std::sync::atomic::Ordering::Relaxed);
-        });
-    }
-
     /// On exit: write the digest if the session changed since the last one. Ctrl+C / Esc skips it.
     async fn exit_digest(&mut self) {
-        for _ in 0..100 {
-            if !self.digest_running.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+        if self.needs_digest() {
+            self.emit(Event::State(AgentState::Digesting));
+            match self.write_digest().await {
+                Some(Ok(msg)) => self.emit(Event::Notice(format!("session digest saved: {msg}"))),
+                Some(Err(e)) => self.error(format!("session digest failed: {e}")),
+                None => self.emit(Event::Notice("session digest skipped".into())),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        if !self.needs_digest() {
-            return self.final_sync().await;
+        self.final_sync().await;
+    }
+
+    /// Ask for the digest in the session's own context; if the reply is unusable, once from the
+    /// condensed log. None: cancelled.
+    async fn write_digest(&mut self) -> Option<Result<String, String>> {
+        let (Some(mc), Some(path)) = (self.cfg.memory.clone(), self.log.path.clone()) else { return None };
+        let Some(info) = dl_memory::read_session(&path) else { return Some(Err(format!("cannot read {}", path.display()))) };
+        let warm = self.warm_prompt();
+        let mut req = self.context_digest_request(warm.is_some());
+        let mut expected = Some(warm.unwrap_or(0));
+        for last in [false, true] {
+            let model = req.model.clone();
+            let (text, usage) = self.digest_reply(req).await?;
+            let cost = usage.as_ref().map(|u| format!(" · {}", digest::describe_usage(&model, u))).unwrap_or_default();
+            if let Some(u) = usage {
+                self.extra_usage("digest", &model, u, expected.take());
+            }
+            match text.and_then(|t| digest::save(&t, &model, &info, &mc.paths.knowledge)) {
+                Ok((_, title)) => return Some(Ok(format!("{title}{cost}"))),
+                Err(e) if last => return Some(Err(e)),
+                Err(e) => self.record(Entry::Note { text: format!("digest from the context failed ({e}); using the condensed log") }),
+            }
+            req = match digest::transcript_request(&info) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
         }
-        let (Some(mc), Some(path)) = (self.cfg.memory.clone(), self.log.path.clone()) else { return };
-        let Some(info) = dl_memory::read_session(&path) else { return };
-        self.emit(Event::State(AgentState::Digesting));
+        None
+    }
+
+    /// The next request of this session plus the digest instruction: everything before it is cached.
+    /// With a cold cache the cheaper `digest` role model reads the same context.
+    fn context_digest_request(&self, warm: bool) -> ChatRequest {
+        let reg = models::registry();
+        let model = if warm { &self.cfg.model } else { reg.role("digest").unwrap_or(&self.cfg.model) };
+        let info = models::lookup(model);
+        let mut messages = project(&self.log.entries, &self.system_prompt());
+        vision::prepare(&mut messages, info.map(|i| i.vision).unwrap_or(false), info.map(|i| i.tool_images).unwrap_or(true));
+        messages.push(dl_provider::Message::user(digest::context_prompt()));
+        ChatRequest {
+            model: model.to_string(),
+            messages,
+            tools: self.tool_definitions(),
+            extra: reg.thinking_extra(model, self.cfg.effort.as_deref()),
+            replay_reasoning: info.map(|i| i.replay_reasoning).unwrap_or(true),
+        }
+    }
+
+    /// None: cancelled. A dismissed agent's digest is not cancelled by deeplake quitting.
+    async fn digest_reply(&mut self, req: ChatRequest) -> Option<(Result<String, String>, Option<Usage>)> {
         let provider = self.provider.clone();
-        let knowledge = mc.paths.knowledge.clone();
-        let work = digest::write(&*provider, &info, &knowledge);
+        let work = digest::run(&*provider, req);
         tokio::pin!(work);
-        let result = loop {
+        loop {
             tokio::select! {
-                r = &mut work => break Some(r),
+                r = &mut work => return Some(r),
                 c = self.cmd_rx.recv() => match c {
-                    Some(Command::Cancel) | Some(Command::Shutdown) | None => break None,
+                    Some(Command::Shutdown) if self.finishing => self.finishing = false,
+                    Some(Command::Cancel) | Some(Command::Shutdown) | None => return None,
                     _ => {}
                 },
             }
-        };
-        match result {
-            Some(Ok(r)) => self.emit(Event::Notice(format!("session digest saved: {}", r.title))),
-            Some(Err(e)) => self.emit(Event::Notice(format!("session digest failed: {e}"))),
-            None => self.emit(Event::Notice("session digest skipped".into())),
         }
-        self.final_sync().await;
     }
 
     async fn final_sync(&self) {
@@ -938,6 +895,7 @@ impl Agent {
             }
             Command::Finish(reason) => {
                 self.shutdown = true;
+                self.finishing = true;
                 self.record(Entry::Note { text: reason });
             }
         }
@@ -1037,6 +995,13 @@ impl Agent {
         self.cost += models::registry().cost(model, u, chrono::Utc::now());
     }
 
+    /// Tokens of a request that is not a step of the agent.
+    fn extra_usage(&mut self, kind: &str, model: &str, u: Usage, expected_cached: Option<u64>) {
+        self.account(model, &u);
+        self.record(Entry::Usage { model: model.into(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached, kind: Some(kind.into()) });
+        self.emit(Event::Usage { last: u, total: self.total.clone(), cost: self.cost });
+    }
+
     /// Models without vision get images as text: describe new ones with the `vision` role model.
     async fn describe_images(&mut self, messages: &[dl_provider::Message]) {
         let todo = vision::undescribed(messages);
@@ -1070,9 +1035,7 @@ impl Agent {
             })
             .await;
             if let Some(u) = usage {
-                self.account(&model, &u);
-                self.record(Entry::Usage { model: model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached: None });
-                self.emit(Event::Usage { last: u, total: self.total.clone(), cost: self.cost });
+                self.extra_usage("vision", &model, u, None);
             }
             match got {
                 Ok(Ok(())) if !text.trim().is_empty() => vision::save_description(&path, text.trim()),
@@ -1234,7 +1197,7 @@ impl Agent {
         if let Some(u) = usage {
             let m = self.cfg.model.clone();
             self.account(&m, &u);
-            self.record(Entry::Usage { model: self.cfg.model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached });
+            self.record(Entry::Usage { model: self.cfg.model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached, kind: None });
             self.last_request = Some((started, self.cfg.model.clone(), self.log.entries.len(), u.prompt_tokens));
             self.last_ctx_tokens = u.prompt_tokens + u.completion_tokens;
             self.overhead_tokens = u.prompt_tokens.saturating_sub(self.last_request_chars as u64 / 3);
@@ -1341,9 +1304,7 @@ impl Agent {
             }
         }
         if let Some(u) = usage {
-            self.account(&model, &u);
-            self.record(Entry::Usage { model: model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached: None });
-            self.emit(Event::Usage { last: u, total: self.total.clone(), cost: self.cost });
+            self.extra_usage("compaction", &model, u, None);
         }
         let missing_sections = ["## Goal", "## Next steps"].iter().any(|h| !summary.contains(h));
         if error.is_some() || summary.trim().len() < 200 || missing_sections {
@@ -1547,17 +1508,24 @@ impl Agent {
     /// threshold (70%). Returns the cached prompt tokens to expect, for the usage log: the previous
     /// prompt while the cache is warm, 0 when it is cold, None when an unload breaks it now.
     fn before_request(&mut self) -> Option<u64> {
-        let ttl = std::time::Duration::from_secs(self.cfg.cache_ttl_secs);
-        let warm = self.last_request.as_ref().filter(|(at, model, len, _)| {
-            model == &self.cfg.model
-                && at.elapsed() < ttl
-                && !self.log.entries.get(*len..).unwrap_or_default().iter().any(|e| matches!(e, Entry::ContextEdit { .. }))
-        });
-        let prev = warm.map(|(_, _, _, p)| *p);
+        let prev = self.warm_prompt();
         if unload_due(prev.is_none(), self.context_estimate(), self.threshold()) && self.apply_pending_unloads() {
             return if prev.is_none() { Some(0) } else { None };
         }
         Some(prev.unwrap_or(0))
+    }
+
+    /// Prompt tokens of the previous request while the provider should still have them cached.
+    fn warm_prompt(&self) -> Option<u64> {
+        let ttl = std::time::Duration::from_secs(self.cfg.cache_ttl_secs);
+        self.last_request
+            .as_ref()
+            .filter(|(at, model, len, _)| {
+                model == &self.cfg.model
+                    && at.elapsed() < ttl
+                    && !self.log.entries.get(*len..).unwrap_or_default().iter().any(|e| matches!(e, Entry::ContextEdit { .. }))
+            })
+            .map(|(_, _, _, p)| *p)
     }
 
     /// Apply every pending unload now (one batch, so one cache break). Returns true if any was.
@@ -2131,13 +2099,6 @@ fn hostname() -> String {
         .ok()
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
         .unwrap_or_else(|| "unknown".into())
-}
-
-/// Idle digest after a failure: only once the session has new turns. A failed digest otherwise
-/// sends the whole transcript to the provider again every idle period (`failed_at` is 0 when no
-/// digest has failed).
-fn idle_retry_due(turns: usize, failed_at: usize) -> bool {
-    turns > failed_at
 }
 
 #[cfg(test)]
@@ -3005,13 +2966,6 @@ mod tests {
         assert!(!evs.iter().any(|e| matches!(e, Event::Error(_))));
     }
 
-    #[test]
-    fn failed_idle_digest_waits_for_new_turns() {
-        assert!(idle_retry_due(4, 0), "no failure yet: due");
-        assert!(!idle_retry_due(4, 4), "failed at 4 turns, still 4: not again");
-        assert!(idle_retry_due(5, 4), "a new turn since the failure: due");
-    }
-
     #[tokio::test]
     async fn background_job_runs_in_the_context_folder() {
         let dir = std::env::temp_dir().join(format!("dl-jobcwd-{}", new_id()));
@@ -3098,6 +3052,39 @@ mod tests {
         let evs = events_until_exit(&mut h).await;
         assert!(evs.iter().any(|e| matches!(e, Event::ToolFinished { output, is_error: false, .. } if output.contains("tool done"))), "{evs:?}");
         assert!(!evs.iter().any(|e| matches!(e, Event::AssistantDone { .. })), "no model call after the tool: {evs:?}");
+    }
+
+    /// Runs one turn, ends the session with `end`; returns (digest body title, digest usage records).
+    async fn digest_after(prompt: &str, digests: Digests, end: Command) -> (Option<String>, usize) {
+        let d = std::env::temp_dir().join(format!("dl-digest-{}", new_id()));
+        let paths = dl_memory::Paths::new(Some(d.join("k")), Some(d.join("sessions")));
+        let mut c = cfg();
+        c.sessions_dir = Some(d.join("sessions"));
+        c.memory = Some(MemoryConfig { paths: paths.clone(), sync: false, digests, index: false, hint_min_score: None });
+        let mut h = spawn(Arc::new(MockProvider { delay: Duration::from_millis(1) }), c);
+        h.commands.send(Command::Submit(prompt.into())).unwrap();
+        collect_until_idle(&mut h, 1).await;
+        h.commands.send(end).unwrap();
+        events_until_exit(&mut h).await;
+        let title = dl_memory::files::digest_files(&paths.knowledge).first().and_then(|p| dl_memory::files::read_digest(p)).map(|d| d.meta.title);
+        let log = dl_memory::session_files(&paths.sessions).remove(0);
+        let n = sessions::load_entries(&log).unwrap().iter().filter(|e| matches!(e, Entry::Usage { kind: Some(k), .. } if k == "digest")).count();
+        let _ = std::fs::remove_dir_all(&d);
+        (title, n)
+    }
+
+    #[tokio::test]
+    async fn digest_comes_from_the_context_and_its_tokens_are_logged() {
+        let ctx = || Some("From context".to_string());
+        assert_eq!(digest_after("hello", Digests::Exit, Command::Shutdown).await, (ctx(), 1));
+        assert_eq!(digest_after("hello", Digests::Finish, Command::Finish("dismissed".into())).await, (ctx(), 1));
+        assert_eq!(digest_after("hello", Digests::Finish, Command::Shutdown).await, (None, 0), "quitting does not digest team agents");
+        assert_eq!(digest_after("hello", Digests::Off, Command::Shutdown).await, (None, 0));
+    }
+
+    #[tokio::test]
+    async fn unusable_context_digest_falls_back_to_the_log_once() {
+        assert_eq!(digest_after("digest-malformed", Digests::Exit, Command::Shutdown).await, (Some("From log".into()), 2));
     }
 
     #[tokio::test]

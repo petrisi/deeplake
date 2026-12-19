@@ -333,7 +333,7 @@ async fn live_cross_session_memory() {
         tool_concurrency: 3,
         skills: Some(Arc::new(lib.reload())),
         skill_hint_min_score: None,
-        memory: Some(dl_core::MemoryConfig { paths: paths.clone(), sync: false, digests: true, idle_minutes: 60, catch_up: 0, hint_min_score: Some(5.0) }),
+        memory: Some(dl_core::MemoryConfig { paths: paths.clone(), sync: false, digests: dl_core::Digests::Exit, index: true, hint_min_score: Some(5.0) }),
         embeddings: use_embeddings.then(|| dl_core::embeddings::EmbedConfig {
             model: std::env::var("DL_EMBED_MODEL").unwrap_or_else(|_| "granite".into()),
             download: true,
@@ -967,5 +967,122 @@ async fn live_pack_skill() {
     eprintln!("model={model}\nanswer: {}\nartifacts: {:?}", text.trim(), std::fs::read_dir(&artifacts).map(|r| r.flatten().map(|e| e.file_name()).collect::<Vec<_>>()).unwrap_or_default());
     if !expect_cmd.is_empty() {
         assert!(cmds.iter().any(|c| c.contains(&expect_cmd)), "expected a command containing {expect_cmd}");
+    }
+}
+
+fn digest_cfg(model: String, dir: &std::path::Path, resume: Option<std::path::PathBuf>) -> CoreConfig {
+    CoreConfig {
+        model,
+        shell: ShellKind::platform_default(),
+        cwd: dir.to_path_buf(),
+        sessions_dir: Some(dir.join("sessions")),
+        resume,
+        effort: None,
+        compact_at: 400_000,
+        keep_recent_tokens: 20_000,
+        cache_ttl_secs: 1200,
+        parallel_tools: true,
+        tool_concurrency: 3,
+        skills: None,
+        skill_hint_min_score: None,
+        memory: Some(dl_core::MemoryConfig {
+            paths: dl_memory::Paths::new(Some(dir.join("knowledge")), Some(dir.join("sessions"))),
+            sync: false,
+            digests: dl_core::Digests::Exit,
+            index: false,
+            hint_min_score: None,
+        }),
+        embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
+        mcp_pool: None,
+        safety: None,
+        approvals: None,
+        pool: None,
+        metadata: Default::default(),
+    }
+}
+
+/// Ends the session and returns its digest file's text and the digest's usage records.
+async fn end_with_digest(mut h: dl_core::CoreHandle, dir: &std::path::Path) -> (String, Vec<(String, dl_provider::Usage)>) {
+    h.commands.send(Command::Shutdown).unwrap();
+    while let Some(e) = h.events.recv().await {
+        match e {
+            Event::Notice(n) | Event::Error(n) => eprintln!("  {n}"),
+            Event::Exited => break,
+            _ => {}
+        }
+    }
+    let file = dl_memory::files::digest_files(&dir.join("knowledge")).first().cloned().expect("a digest");
+    let log = dl_memory::session_files(&dir.join("sessions")).remove(0);
+    let usage = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| match serde_json::from_str(l) {
+            Ok(dl_core::log::Entry::Usage { model, usage, kind: Some(k), .. }) if k == "digest" => Some((model, usage)),
+            _ => None,
+        })
+        .collect();
+    (std::fs::read_to_string(file).unwrap(), usage)
+}
+
+/// Digests from the context of copies of real logs (DL_DIGEST_LOGS: paths separated by `;`), twice
+/// each: the second run should be cached. No tool runs. DL_DIGEST_OUT keeps the digests.
+#[tokio::test]
+#[ignore]
+async fn live_context_digest_of_real_logs() {
+    let Ok(logs) = std::env::var("DL_DIGEST_LOGS") else { return };
+    let mut bad = vec![];
+    for src in logs.split(';').map(std::path::PathBuf::from) {
+        let name = src.file_name().unwrap().to_string_lossy().to_string();
+        for run in 1..=2 {
+            let dir = std::env::temp_dir().join(format!("dl-digest-live-{name}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("sessions")).unwrap();
+            let copy = dir.join("sessions").join(&name);
+            std::fs::copy(&src, &copy).unwrap();
+            eprintln!("{name} run {run}");
+            let h = dl_core::spawn(provider(), digest_cfg(live_model(), &dir, Some(copy)));
+            let (text, usage) = end_with_digest(h, &dir).await;
+            if usage.len() != 1 {
+                bad.push(format!("{name} run {run}"));
+            }
+            if let Ok(out) = std::env::var("DL_DIGEST_OUT") {
+                std::fs::write(std::path::Path::new(&out).join(format!("{name}.{run}.md")), text).unwrap();
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    assert!(bad.is_empty(), "fell back to the log: {bad:?}");
+}
+
+/// A short session with tools, ended while the cache is warm: the digest comes from its own model.
+#[tokio::test]
+#[ignore]
+async fn live_context_digest_is_cached() {
+    for model in [live_model(), role("DL_SUB_MODEL", "subagent")] {
+        let dir = std::env::temp_dir().join(format!("dl-digest-{}", dl_core::log::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.conf"), "port = 8081\n# overridden by APP_PORT\n").unwrap();
+        let mut h = dl_core::spawn(provider(), digest_cfg(model.clone(), &dir, None));
+        for text in ["Read app.conf in the current folder. Which port is used, and what overrides it?", "Change the port to 9090 and verify the file."] {
+            h.commands.send(Command::Submit(text.into())).unwrap();
+            let mut busy = false;
+            while let Some(e) = h.events.recv().await {
+                match e {
+                    Event::State(AgentState::Idle) if busy => break,
+                    Event::State(s) if s != AgentState::Idle => busy = true,
+                    _ => {}
+                }
+            }
+        }
+        let (text, usage) = end_with_digest(h, &dir).await;
+        eprintln!("{model}: {usage:?}\n{text}");
+        assert_eq!(usage.len(), 1, "one request, from the context");
+        assert_eq!(usage[0].0, model);
+        assert!(text.contains("9090"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

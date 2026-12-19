@@ -175,7 +175,8 @@ pub async fn history(cmd: HistoryCmd, cfg: &Config, provider: impl FnOnce() -> a
             for info in targets {
                 match dl_core::digest::write(&*provider, &info, &p.knowledge).await {
                     Ok(r) => {
-                        println!("{} → {}", info.id, r.title);
+                        let cost = r.usage.as_ref().map(|u| format!(" · {}", dl_core::digest::describe_usage(&r.model, u))).unwrap_or_default();
+                        println!("{} → {}{cost}", info.id, r.title);
                         written.push(r.path);
                     }
                     Err(e) => println!("{}: failed: {e}", info.id),

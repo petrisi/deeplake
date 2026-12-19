@@ -895,7 +895,7 @@ impl Engine {
         tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
             loop {
-                let working = handle.states.lock().unwrap().values().any(|s| !matches!(s, AgentState::Idle | AgentState::Waiting));
+                let working = handle.states.lock().unwrap().values().any(|s| !matches!(s, AgentState::Idle | AgentState::Waiting | AgentState::Digesting));
                 if (!working && gate.active() == 0) || tokio::time::Instant::now() > deadline {
                     break;
                 }

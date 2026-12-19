@@ -16,4 +16,5 @@ tokio = { version = "1.54.1", features = ["full"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
+dl-memory = { version = "0.1.0", path = "../dl-memory" }
 dl-skills = { version = "0.1.0", path = "../dl-skills" }

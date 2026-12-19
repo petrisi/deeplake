@@ -60,6 +60,32 @@ fn tool_ok(e: &EngineEvent, agent: &str, needle: &str) -> bool {
     matches!(e, EngineEvent::Core(k, Event::ToolFinished { output, is_error: false, .. }) if k.agent == agent && output.contains(needle))
 }
 
+/// Quitting while a dismissed agent's digest waits at the pause gate: the digest is written, then deeplake stops.
+#[tokio::test]
+async fn quit_lets_a_dismissed_agent_write_its_digest() {
+    let dir = std::env::temp_dir().join(format!("dl-engine-{}", dl_core::log::new_id()));
+    let (base, k, s) = (factory(dir.join("sessions")), dir.join("knowledge"), dir.join("sessions"));
+    let f: dl_engine::ConfigFactory = Arc::new(move |spec: &dl_engine::AgentSpec| {
+        let mut c = base(spec);
+        if spec.role == dl_engine::Role::Worker {
+            let paths = dl_memory::Paths::new(Some(k.clone()), Some(s.clone()));
+            c.memory = Some(dl_core::MemoryConfig { paths, sync: false, digests: dl_core::Digests::Finish, index: false, hint_min_score: None });
+        }
+        c
+    });
+    let (eng, mut rx) = dl_engine::start(Arc::new(MockProvider { delay: Duration::from_millis(1) }), f, Store::new(dir.join("ws")));
+    eng.set_paused(false);
+    let id = eng.create_project("Demo", dir.join("demo"), r#"call-tool team {"action":"spawn","name":"w1","task":"hello"}"#).await.unwrap();
+    wait_for(&mut rx, "w1 replies", |e| matches!(e, EngineEvent::Core(k, Event::AssistantDone { .. }) if k.agent == "w1")).await;
+    eng.set_paused(true);
+    eng.command(&AgentKey::new(&id, "w1"), dl_core::Command::Finish("dismissed".into()));
+    wait_for(&mut rx, "digest started", |e| matches!(e, EngineEvent::Core(k, Event::State(dl_core::AgentState::Digesting)) if k.agent == "w1")).await;
+    eng.shutdown();
+    wait_for(&mut rx, "stopped", |e| matches!(e, EngineEvent::Stopped)).await;
+    assert_eq!(dl_memory::files::digest_files(&dir.join("knowledge")).len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn project_lifecycle() {
     let dir = std::env::temp_dir().join(format!("dl-engine-{}", dl_core::log::new_id()));

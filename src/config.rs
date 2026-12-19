@@ -25,9 +25,7 @@ pub const SAMPLE: &str = r#"# deeplake configuration
 # skill_hint_min_score = 8.0    # search score needed for a hint
 # knowledge_dir = "~/src/deeplake-knowledge"   # digests + learnings (git repo recommended)
 # knowledge_sync = true          # git pull at start, commit + push digests/learnings (default: on if it is a repo)
-# digests = true                 # write a digest of each session (idle, exit, catch-up)
-# digest_idle_minutes = 10
-# digest_catch_up = 3            # earlier sessions to digest at start
+# digests = true                 # write a digest of each session (at exit; team agents when dismissed)
 # history_hints = true           # suggest relevant past sessions/learnings on the first message
 # history_hint_min_score = 25.0
 # embeddings = true              # local semantic search (downloads a ~160 MB model on first use)
@@ -62,8 +60,11 @@ pub struct Config {
     pub knowledge_dir: Option<String>,
     pub knowledge_sync: Option<bool>,
     pub digests: Option<bool>,
-    pub digest_idle_minutes: Option<u64>,
-    pub digest_catch_up: Option<usize>,
+    /// No longer used; accepted so that older config files load.
+    #[allow(dead_code)]
+    digest_idle_minutes: Option<u64>,
+    #[allow(dead_code)]
+    digest_catch_up: Option<usize>,
     pub history_hints: Option<bool>,
     pub history_hint_min_score: Option<f32>,
     pub embeddings: Option<bool>,

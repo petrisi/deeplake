@@ -1076,6 +1076,7 @@ dependencies = [
  "chrono",
  "dl-core",
  "dl-dirs",
+ "dl-memory",
  "dl-provider",
  "dl-skills",
  "futures",
