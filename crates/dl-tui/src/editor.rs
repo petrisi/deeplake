@@ -3,7 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Editor {
     lines: Vec<Vec<char>>,
     row: usize,
@@ -102,6 +102,22 @@ impl Editor {
             self.backspace();
         }
     }
+
+    pub fn delete_word_forward(&mut self) {
+        let l = &self.lines[self.row];
+        if self.col == l.len() {
+            return self.delete();
+        }
+        let mut end = self.col;
+        while end < l.len() && l[end] == ' ' {
+            end += 1;
+        }
+        while end < l.len() && l[end] != ' ' {
+            end += 1;
+        }
+        self.lines[self.row].drain(self.col..end);
+    }
+
 
     pub fn kill_to_start(&mut self) {
         self.lines[self.row].drain(..self.col);
@@ -253,6 +269,49 @@ impl Editor {
         (out, w(&line[start..self.col]))
     }
 
+    /// Start columns (char indexes) of the current line's visual rows when wrapped to `width`, as
+    /// in `layout`.
+    fn row_starts(&self, width: usize) -> Vec<usize> {
+        let width = width.max(2);
+        let line = &self.lines[self.row];
+        let (mut starts, mut w) = (vec![0], 0);
+        for (c, ch) in line.iter().enumerate() {
+            let cw = ch.width().unwrap_or(0);
+            if w + cw > width {
+                starts.push(c);
+                w = 0;
+            }
+            w += cw;
+        }
+        if w >= width && self.col == line.len() {
+            starts.push(line.len());
+        }
+        starts
+    }
+
+    /// Move one visual row up (-1) or down (1) within the wrapped current line, keeping the column.
+    /// False at its first or last visual row.
+    pub fn visual_move(&mut self, width: usize, dir: isize) -> bool {
+        let starts = self.row_starts(width);
+        let at = starts.iter().rposition(|&s| s <= self.col).unwrap_or(0);
+        let Some(to) = at.checked_add_signed(dir).filter(|&t| t < starts.len()) else { return false };
+        let line = &self.lines[self.row];
+        let offset: usize = line[starts[at]..self.col].iter().map(|c| c.width().unwrap_or(0)).sum();
+        let end = starts.get(to + 1).copied().unwrap_or(line.len());
+        let (mut col, mut w) = (starts[to], 0);
+        while col < end && w + line[col].width().unwrap_or(0) <= offset {
+            w += line[col].width().unwrap_or(0);
+            col += 1;
+        }
+        // The last column of a full row belongs to the next row.
+        if col == end && to + 1 < starts.len() && col > starts[to] {
+            col -= 1;
+        }
+        self.col = col;
+        true
+    }
+
+
     /// Soft-wrap to `width` columns. Returns visual lines and the cursor's (row, col).
     pub fn layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
         let width = width.max(2);
@@ -326,6 +385,25 @@ mod tests {
         e.home();
         assert_eq!(e.view_line(4), ("0123".to_string(), 0));
     }
+
+    #[test]
+    fn visual_rows_and_words() {
+        let mut e = Editor::new();
+        e.insert_str("abcd efgh ij");
+        let (lines, cur) = e.layout(5);
+        assert_eq!((lines.as_slice(), cur), (["abcd ", "efgh ", "ij"].map(String::from).as_slice(), (2, 2)));
+        assert!(e.visual_move(5, -1));
+        assert_eq!(e.layout(5).1, (1, 2));
+        assert!(e.visual_move(5, -1) && !e.visual_move(5, -1));
+        assert_eq!(e.layout(5).1, (0, 2));
+        assert!(e.visual_move(5, 1) && e.visual_move(5, 1) && !e.visual_move(5, 1));
+        e.home();
+        e.delete_word_forward();
+        assert_eq!(e.text(), " efgh ij");
+        e.delete_word_forward();
+        assert_eq!(e.text(), " ij");
+    }
+
 
     #[test]
     fn history_roundtrip() {
