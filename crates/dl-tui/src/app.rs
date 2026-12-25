@@ -674,6 +674,10 @@ impl App {
                     KeyCode::Backspace => {
                         note.pop();
                     }
+                    // qterminal's default keytab sends ^H (0x08) for Backspace, not DEL.
+                    KeyCode::Char('h') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        note.pop();
+                    }
                     KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => note.push(c),
                     _ => {}
                 }
@@ -787,6 +791,8 @@ impl App {
             KeyCode::Enter => self.submit(),
             KeyCode::Backspace if ctrl || alt => self.editor.delete_word_back(),
             KeyCode::Backspace => self.editor.backspace(),
+            // qterminal's default keytab sends ^H (0x08) for Backspace, not DEL.
+            KeyCode::Char('h') if ctrl => self.editor.backspace(),
             KeyCode::Delete => self.editor.delete(),
             KeyCode::Left if ctrl || alt => self.editor.word_left(),
             KeyCode::Right if ctrl || alt => self.editor.word_right(),
@@ -930,6 +936,11 @@ impl App {
             KeyCode::PageUp => p.move_by(-10),
             KeyCode::PageDown => p.move_by(10),
             KeyCode::Backspace => {
+                p.filter.pop();
+                p.selected = 0;
+            }
+            // qterminal's default keytab sends ^H (0x08) for Backspace, not DEL.
+            KeyCode::Char('h') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 p.filter.pop();
                 p.selected = 0;
             }

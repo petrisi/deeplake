@@ -231,6 +231,8 @@ impl Editor {
             KeyCode::Char('e') if ctrl => self.end(),
             KeyCode::Backspace if ctrl || alt => self.delete_word_back(),
             KeyCode::Backspace => self.backspace(),
+            // qterminal's default keytab sends ^H (0x08) for Backspace, not DEL.
+            KeyCode::Char('h') if ctrl => self.backspace(),
             KeyCode::Delete => self.delete(),
             KeyCode::Left if ctrl || alt => self.word_left(),
             KeyCode::Right if ctrl || alt => self.word_right(),

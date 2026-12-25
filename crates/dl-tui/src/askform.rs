@@ -190,6 +190,8 @@ impl Form {
                 KeyCode::Char('w') if ctrl => (e.delete_word_back(), true).1,
                 KeyCode::Backspace if ctrl || alt => (e.delete_word_back(), true).1,
                 KeyCode::Backspace => (e.backspace(), true).1,
+                // qterminal's default keytab sends ^H (0x08) for Backspace, not DEL.
+                KeyCode::Char('h') if ctrl => (e.backspace(), true).1,
                 KeyCode::Delete if ctrl || alt => (e.delete_word_forward(), true).1,
                 KeyCode::Delete => (e.delete(), true).1,
                 _ => false,
