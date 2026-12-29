@@ -12,10 +12,12 @@ permissions:
 
 jobs:
   linux:
-    # Ubuntu 22.04 (glibc 2.35): the binary also runs on older distributions.
-    runs-on: ubuntu-22.04
+    # Ubuntu 24.04: ONNX Runtime's static library needs glibc 2.39 (Ubuntu 24.04, Debian 13 or newer).
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      # OpenSSL is needed at build time only (the ONNX Runtime download).
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -36,10 +38,8 @@ jobs:
           path: dist/*.tar.gz*
 
   windows:
-    # Static C runtime: deeplake.exe needs no VC++ redistributable.
+    # Dynamic C runtime (ONNX Runtime's static library needs it): users need the VC++ redistributable.
     runs-on: windows-2025
-    env:
-      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

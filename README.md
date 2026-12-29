@@ -32,7 +32,9 @@ binary for Linux and Windows.
 
 ## Quick start
 
-1. Install with Rust (stable, edition 2024):
+1. Download the release for your system from
+   [Releases](https://github.com/petrisi/deeplake/releases) (Linux x86_64 tarball or Windows x64
+   zip), check its `.sha256`, unpack, and put `deeplake` on your PATH. Or build it:
    `cargo install --git https://github.com/petrisi/deeplake --locked`.
 2. Create an API key on the [DeepSeek platform](https://platform.deepseek.com/) and set it:
 
@@ -216,8 +218,12 @@ an agent run it.
 
 ## Building from source
 
-Rust stable (edition 2024). On Windows, the MSVC toolchain; the shell tool uses PowerShell 7
-(`winget install Microsoft.PowerShell`).
+Rust stable (edition 2024). On Linux, OpenSSL headers for the build (`libssl-dev`, `pkg-config`).
+On Windows, the MSVC toolchain.
+
+Release builds run on Linux with glibc 2.39 or newer (Ubuntu 24.04, Debian 13) and on Windows 10
+or 11 with the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+On Windows the shell tool uses PowerShell 7 (`winget install Microsoft.PowerShell`).
 
 ```sh
 cargo install --path . --locked
@@ -232,6 +238,9 @@ cargo test --workspace
 DEEPLAKE_API_KEY=sk-... cargo test -p dl-core --test live -- --ignored --nocapture
 DEEPLAKE_API_KEY=sk-... cargo test -p dl-engine --test live -- --ignored --nocapture
 ```
+
+Pushing a tag `vX.Y.Z` makes `.github/workflows/release.yml` test, build and publish the Linux
+tarball and the Windows zip.
 
 ## Disclaimer and license
 
