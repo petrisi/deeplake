@@ -428,7 +428,17 @@ impl Agent {
             }
         }
         self.chars_since_usage += compact::entry_chars(&e);
-        self.log.append(e);
+        let Some(change) = self.log.append(e) else { return };
+        let message = match change {
+            log::SaveChange::Recovered => return self.emit(Event::Notice("the session is being saved again; nothing is missing from its log".into())),
+            log::SaveChange::Failed(err) => format!(
+                "saving this session failed: {err}. You can go on, but what follows may be lost when deeplake closes ({})",
+                self.log.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+            ),
+        };
+        // An error event would mark a subagent's whole run as failed.
+        let subagent = self.cfg.metadata.get("role").and_then(|r| r.as_str()) == Some("subagent");
+        self.emit(if subagent { Event::Notice(message) } else { Event::Error(message) });
     }
 
     /// This session's artifacts folder (`DEEPLAKE_ARTIFACTS` of its commands).
@@ -759,13 +769,16 @@ impl Agent {
         }
     }
 
-    async fn final_sync(&self) {
+    async fn final_sync(&mut self) {
         let Some(mc) = self.cfg.memory.clone().filter(|m| m.sync) else { return };
         let (k, id) = (mc.paths.knowledge.clone(), self.log.id.clone());
-        let _ = tokio::task::spawn_blocking(move || {
+        let r = tokio::task::spawn_blocking(move || {
             dl_memory::sync::commit_push(&k, &[std::path::Path::new("digests"), std::path::Path::new("learnings")], &format!("Update knowledge ({id})"), true)
         })
         .await;
+        if let Ok(Err(e)) = r {
+            self.error(format!("knowledge sync failed: {e}. Digests and learnings are saved on this computer; the next session tries again."));
+        }
     }
 
     /// First message of a session: suggest relevant past sessions and learnings.
@@ -1021,17 +1034,18 @@ impl Agent {
             extra.insert("thinking".into(), serde_json::json!({"type": "disabled"}));
             let req = ChatRequest { model: model.clone(), messages: vec![msg], tools: vec![], extra, replay_reasoning: false };
             let mut rx = self.provider.stream_chat(req);
-            let (mut text, mut usage) = (String::new(), None);
+            let (mut text, mut usage, mut finished) = (String::new(), None, false);
             let got = tokio::time::timeout(std::time::Duration::from_secs(180), async {
                 while let Some(ev) = rx.recv().await {
                     match ev {
                         Ok(StreamEvent::TextDelta(t)) => text.push_str(&t),
                         Ok(StreamEvent::Usage(u)) => usage = Some(u),
+                        Ok(StreamEvent::Finish(_)) => finished = true,
                         Ok(_) => {}
                         Err(e) => return Err(e.to_string()),
                     }
                 }
-                Ok(())
+                if finished { Ok(()) } else { Err(dl_provider::ProviderError::incomplete().to_string()) }
             })
             .await;
             if let Some(u) = usage {
@@ -1165,6 +1179,10 @@ impl Agent {
             self.emit(Event::AssistantDone { interrupted: false });
             return Step::Interrupted;
         }
+        // No finish signal: the answer is cut off somewhere. Its tool calls must not run.
+        if finish.is_none() && !interrupted && failed.is_none() {
+            failed = Some(dl_provider::ProviderError::incomplete());
+        }
 
         let tool_calls: Vec<ToolCall> = if interrupted || failed.is_some() {
             vec![]
@@ -1271,6 +1289,7 @@ impl Agent {
         let mut rx = self.provider.stream_chat(req);
         let mut summary = String::new();
         let mut usage = None;
+        let mut finished = false;
         let mut error = None;
         enum Sel {
             Ev(Option<Result<StreamEvent, dl_provider::ProviderError>>),
@@ -1285,6 +1304,7 @@ impl Agent {
                 Sel::Ev(None) => break,
                 Sel::Ev(Some(Ok(StreamEvent::TextDelta(d)))) => summary.push_str(&d),
                 Sel::Ev(Some(Ok(StreamEvent::Usage(u)))) => usage = Some(u),
+                Sel::Ev(Some(Ok(StreamEvent::Finish(_)))) => finished = true,
                 Sel::Ev(Some(Ok(_))) => {}
                 Sel::Ev(Some(Err(e))) => {
                     error = Some(e.to_string());
@@ -1305,6 +1325,9 @@ impl Agent {
         }
         if let Some(u) = usage {
             self.extra_usage("compaction", &model, u, None);
+        }
+        if !finished && error.is_none() {
+            error = Some(dl_provider::ProviderError::incomplete().to_string());
         }
         let missing_sections = ["## Goal", "## Next steps"].iter().any(|h| !summary.contains(h));
         if error.is_some() || summary.trim().len() < 200 || missing_sections {
@@ -2155,6 +2178,38 @@ mod tests {
         }
         out
     }
+
+    /// The first response has a complete tool call but no finish signal; then it works.
+    struct CutOff(std::sync::atomic::AtomicUsize, String);
+    impl dl_provider::Provider for CutOff {
+        fn name(&self) -> &str {
+            "cut off"
+        }
+        fn stream_chat(&self, _r: dl_provider::ChatRequest) -> mpsc::Receiver<Result<StreamEvent, dl_provider::ProviderError>> {
+            let (tx, rx) = mpsc::channel(8);
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let arguments = serde_json::json!({"path": self.1, "content": "x"}).to_string();
+                tx.try_send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some("c".into()), name: Some("write".into()), arguments })).unwrap();
+            } else {
+                tx.try_send(Ok(StreamEvent::TextDelta("complete answer".into()))).unwrap();
+                tx.try_send(Ok(StreamEvent::Finish("stop".into()))).unwrap();
+            }
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_of_an_incomplete_response_do_not_run() {
+        let f = std::env::temp_dir().join(format!("dl-cutoff-{}", new_id()));
+        let mut h = spawn(Arc::new(CutOff(Default::default(), f.display().to_string())), cfg());
+        h.commands.send(Command::Submit("hello".into())).unwrap();
+        let evs = collect_until_idle(&mut h, 1).await;
+        assert!(!f.exists());
+        assert!(!evs.iter().any(|e| matches!(e, Event::ToolStarted { .. })));
+        assert!(evs.iter().any(|e| matches!(e, Event::Notice(n) if n.contains("retrying (1/2)"))));
+        assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(t) if t == "complete answer")));
+    }
+
 
     #[tokio::test]
     async fn provider_errors_are_kept_in_the_session_log() {

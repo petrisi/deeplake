@@ -178,7 +178,7 @@ fn base_core_config(cfg: &config::Config, model: &str, effort: Option<String>, c
         shared_embedder: None,
         mcp_pool: None,
         safety: Some(dl_core::safety::SafetyConfig {
-            mode: dl_core::safety::Mode::parse(cfg.safety.as_deref().unwrap_or("standard")),
+            mode: dl_core::safety::Mode::parse(cfg.safety.as_deref().unwrap_or("standard")).unwrap_or(dl_core::safety::Mode::Strict),
             allow: cfg.safety_allow.clone().unwrap_or_default(),
             confirm: cfg.safety_confirm.clone().unwrap_or_default(),
         }),

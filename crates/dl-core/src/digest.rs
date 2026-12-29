@@ -91,14 +91,18 @@ pub fn transcript_request(info: &SessionInfo) -> Result<ChatRequest, String> {
 /// Reply text and token usage (also when the request failed part-way). Tool calls are ignored.
 pub async fn run(provider: &dyn Provider, req: ChatRequest) -> (Result<String, String>, Option<Usage>) {
     let mut rx = provider.stream_chat(req);
-    let (mut text, mut usage) = (String::new(), None);
+    let (mut text, mut usage, mut finished) = (String::new(), None, false);
     while let Some(ev) = rx.recv().await {
         match ev {
             Ok(StreamEvent::TextDelta(d)) => text.push_str(&d),
             Ok(StreamEvent::Usage(u)) => usage = Some(u),
+            Ok(StreamEvent::Finish(_)) => finished = true,
             Ok(_) => {}
             Err(e) => return (Err(e.to_string()), usage),
         }
+    }
+    if !finished {
+        return (Err(dl_provider::ProviderError::incomplete().to_string()), usage);
     }
     (Ok(text), usage)
 }

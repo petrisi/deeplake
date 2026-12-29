@@ -50,6 +50,7 @@ impl Provider for MockProvider {
                         return;
                     }
                 }
+                let _ = tx.send(Ok(StreamEvent::Finish("stop".into()))).await;
                 let _ = tx.send(Ok(StreamEvent::Usage(Usage { prompt_tokens: 5000, completion_tokens: 300, cached_tokens: 0, reasoning_tokens: 0 }))).await;
                 return;
             }
@@ -59,6 +60,7 @@ impl Provider for MockProvider {
                 let bad = in_context && req.messages.iter().any(|m| m.role == Role::User && m.content.contains("digest-malformed"));
                 let text = if bad { "Sure, I will continue." } else if in_context { "TITLE: From context\nTAGS: mock\n\n## Goal\ng\n## Outcome\no" } else { "TITLE: From log\nTAGS: mock\n\n## Goal\ng\n## Outcome\no" };
                 let _ = tx.send(Ok(StreamEvent::TextDelta(text.into()))).await;
+                let _ = tx.send(Ok(StreamEvent::Finish("stop".into()))).await;
                 let _ = tx.send(Ok(StreamEvent::Usage(Usage { prompt_tokens: 1000, completion_tokens: 50, cached_tokens: 900, reasoning_tokens: 0 }))).await;
                 return;
             }
