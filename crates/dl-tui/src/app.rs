@@ -122,7 +122,8 @@ pub struct App {
     skills_loaded: Vec<(String, usize)>,
     /// Terminal graphics (kitty / sixel / iTerm2 / halfblocks); None disables inline images.
     pub picker: Option<ratatui_image::picker::Picker>,
-    img_cache: HashMap<String, Option<ratatui_image::protocol::StatefulProtocol>>,
+    /// Per (picture, shown in the side pane): each place keeps its own size, so neither resizes the other.
+    img_cache: HashMap<(String, bool), Option<ratatui_image::protocol::StatefulProtocol>>,
     img_slots: Vec<(usize, String)>,
     side_tool: Option<String>,
     side_scroll: usize,
@@ -1169,10 +1170,9 @@ impl App {
         let input_w = area.width.saturating_sub(4) as usize;
         let (ed_lines, cursor) = self.editor.layout(input_w.max(1));
         let queue_h = if self.queue.is_empty() && self.attachments.is_empty() { 0 } else { 1 };
-        // A multi-line reason (an MCP tool-definition diff) gets up to 15 lines.
         let approval_h: u16 = match self.approvals.front() {
             None => 0,
-            Some(r) => 5 + r.reason.lines().count().clamp(1, 15) as u16,
+            Some(r) => 5 + reason_lines(&r.reason, area.width.saturating_sub(2) as usize).len().max(1) as u16,
         };
         let input_h = (ed_lines.len().clamp(1, 8) + 2) as u16;
         // An approval is shown first; the form waits behind it.
@@ -1450,7 +1450,7 @@ impl App {
         for (start, path) in &slots {
             if *start >= top && start + IMG_ROWS <= top + h {
                 let r = Rect { x: inner.x + 2, y: inner.y + (start - top) as u16, width: inner.width.saturating_sub(2).min(72), height: IMG_ROWS as u16 };
-                self.draw_image(f, r, path);
+                self.draw_image(f, r, path, false);
             }
         }
         self.img_slots = slots;
@@ -1489,9 +1489,9 @@ impl App {
         Some(h.finish())
     }
 
-    fn draw_image(&mut self, f: &mut Frame, r: Rect, path: &str) {
+    fn draw_image(&mut self, f: &mut Frame, r: Rect, path: &str, side: bool) {
         let Some(picker) = &self.picker else { return };
-        let entry = self.img_cache.entry(path.to_string()).or_insert_with(|| dl_core::vision::open(path).ok().map(|img| picker.new_resize_protocol(img)));
+        let entry = self.img_cache.entry((path.to_string(), side)).or_insert_with(|| dl_core::vision::open(path).ok().map(|img| picker.new_resize_protocol(img)));
         match entry {
             Some(proto) => f.render_stateful_widget(ratatui_image::StatefulImage::default(), r, proto),
             None => f.render_widget(Paragraph::new(Span::styled("(cannot display image)", Style::default().fg(ERR))), r),
@@ -1577,7 +1577,7 @@ impl App {
         if let Some(img) = preview {
             let ih = (inner.height / 2).clamp(6, 24);
             let r = Rect { height: ih, ..inner };
-            self.draw_image(f, r, &img);
+            self.draw_image(f, r, &img, true);
             inner = Rect { y: inner.y + ih + 1, height: inner.height.saturating_sub(ih + 1), ..inner };
         }
         let tool = self.side_tool.as_ref().and_then(|id| self.tools.get(id).map(|t| (id, t)));
@@ -1646,10 +1646,7 @@ impl App {
         let w = inner.width as usize;
         let cmd: String = req.command.replace('\n', " ⏎ ").chars().take(w.saturating_sub(4) * 2).collect();
         let mut lines: Vec<Line> = wrap(&format!("$ {cmd}"), w).into_iter().take(2).map(|l| Line::styled(l, Style::default().fg(CODE).add_modifier(Modifier::BOLD))).collect();
-        let reason: Vec<&str> = req.reason.lines().collect();
-        for (i, l) in reason.iter().take(15).enumerate() {
-            let text: String = if i == 14 && reason.len() > 15 { format!("… {} more lines", reason.len() - 14) } else { l.chars().take(w).collect() };
-            let color = if l.starts_with("+ ") { OK } else if l.starts_with("- ") { ERR } else { WARN };
+        for (text, color) in reason_lines(&req.reason, w) {
             lines.push(Line::styled(text, Style::default().fg(color)));
         }
         if let Some(note) = &self.approval_note {
@@ -1721,7 +1718,10 @@ impl App {
             ed_lines.iter().skip(top).take(h).map(|l| Line::raw(l.clone())).collect()
         };
         f.render_widget(Paragraph::new(text), inner);
-        f.set_cursor_position(Position::new(inner.x + cursor.1 as u16, inner.y + (cursor.0 - top) as u16));
+        // An approval or question form takes the keys: no terminal cursor in the input.
+        if self.form.is_none() && self.approvals.is_empty() {
+            f.set_cursor_position(Position::new(inner.x + cursor.1 as u16, inner.y + (cursor.0 - top) as u16));
+        }
     }
 
     fn draw_status(&self, f: &mut Frame, area: Rect) {
@@ -1811,6 +1811,22 @@ fn skill_result_summary(out: &str) -> String {
 /// (`@ \ { } [ ] $ €` on most European layouts) as Ctrl+Alt: those carry the produced character.
 pub(crate) fn is_text_key(c: char, m: KeyModifiers) -> bool {
     !m.contains(KeyModifiers::CONTROL) || (m.contains(KeyModifiers::ALT) && !c.is_ascii_alphabetic())
+}
+
+/// An approval's reason wrapped to `w`, at most 15 rows; diff lines (an MCP tool-definition change)
+/// keep their colour on every row.
+fn reason_lines(reason: &str, w: usize) -> Vec<(String, Color)> {
+    let mut out = Vec::new();
+    for l in reason.lines() {
+        let color = if l.starts_with("+ ") { OK } else if l.starts_with("- ") { ERR } else { WARN };
+        out.extend(wrap(l, w.max(1)).into_iter().map(|r| (r, color)));
+    }
+    if out.len() > 15 {
+        let more = out.len() - 14;
+        out.truncate(14);
+        out.push((format!("… {more} more lines"), WARN));
+    }
+    out
 }
 
 /// Existing image files referenced in text: `@path`, bare or quoted paths, `file://` URIs.
@@ -2105,6 +2121,8 @@ mod tests {
         term.draw(|f| app.draw(f)).unwrap();
         let sc = screen(&term);
         assert!(sc.contains("primary asks 1 question") && sc.contains("★ recommended") && sc.contains("Other:") && sc.contains("skip"), "{sc}");
+        let cur = term.get_cursor_position().unwrap();
+        assert!(!app.rects.input.contains(cur), "no input cursor under the form");
         type_str(&mut app, "x"); // within the guard period: ignored
         assert!(app.editor.is_empty());
         app.form_shown = Some(Instant::now() - std::time::Duration::from_secs(1));
@@ -2119,6 +2137,19 @@ mod tests {
         drop(rrx);
         app.on_tick();
         assert!(app.form.is_none() && app.pending_questions() == 0);
+    }
+
+    #[test]
+    fn long_approval_reason_wraps() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "deepseek-flash".into(), "mock".into());
+        let (rtx, _rrx) = tokio::sync::oneshot::channel();
+        let reason = "MCP server 'build123d' is not trusted (stdio: /home/demo/.local/bin/build123d-mcp --exec-timeout 600); a = allow it for this agent, p = trust it for all agents, END";
+        app.push_approval(dl_core::safety::ApprovalRequest { command: "deeplake mcp call build123d health_check {}".into(), reason: reason.into(), agent: "w1".into(), respond: rtx });
+        let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let sc = screen(&term);
+        assert!(sc.contains("END") && sc.contains("deny"), "{sc}");
     }
 
     #[test]
