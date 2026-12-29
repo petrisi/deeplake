@@ -1,4 +1,4 @@
-# deeplake
+# [deeplake](https://www.simol.in/deeplake/)
 
 A terminal agent harness for the DeepSeek API. Derived from
 [qwenlake](https://github.com/petrisi/qwenlake). Built-in tools: `shell`, `read`, `edit`, `write`,
