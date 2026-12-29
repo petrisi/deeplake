@@ -1470,7 +1470,8 @@ mod tests {
         assert!(sc.contains("primary") && sc.contains("> hello"), "{sc}");
         sh.on_term(key(KeyCode::Esc));
         let sc = screen(&mut sh);
-        assert!(sc.contains("Demo Report") && sc.contains("demo-report"), "{sc}");
+        assert!(sc.contains("Demo Report"), "{sc}");
+        assert!(sh.snapshot.projects[0].root.ends_with("demo-report"));
         sh.on_term(key(KeyCode::Enter));
         sh.on_term(key(KeyCode::Enter));
         assert!(matches!(sh.screen, Screen::Agent(_)));
