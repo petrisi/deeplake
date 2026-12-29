@@ -20,7 +20,8 @@ impl OpenAiProvider {
     pub fn new(name: impl Into<String>, base_url: impl Into<String>, api_key: impl Into<String>) -> Result<Self, ProviderError> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(300))
+            // Longest silence between bytes; every request streams.
+            .read_timeout(Duration::from_secs(120))
             .user_agent(concat!("deeplake/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| ProviderError::Config(e.to_string()))?;
