@@ -1639,7 +1639,7 @@ impl App {
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
             .border_style(Style::default().fg(ERR))
-            .title(Line::styled(format!(" ⚠ {} wants to run{more} ", if req.agent == "main" { "the agent".to_string() } else { format!("subagent \"{}\"", req.agent) }), Style::default().fg(ERR).add_modifier(Modifier::BOLD)));
+            .title(Line::styled(format!(" ⚠ {} wants to run{more} ", if req.agent == "main" { "the agent".to_string() } else { format!("agent \"{}\"", req.agent) }), Style::default().fg(ERR).add_modifier(Modifier::BOLD)));
         let inner = block.inner(area);
         f.render_widget(Clear, area);
         f.render_widget(block, area);
@@ -1882,6 +1882,8 @@ pub(crate) fn price_tag() -> Span<'static> {
 }
 
 pub(crate) fn fmt_cost(usd: f64) -> String {
+    // An empty f64 sum is -0.0, which would print as "$-0.000".
+    let usd = usd + 0.0;
     if usd < 10.0 { format!("${usd:.3}") } else { format!("${usd:.2}") }
 }
 
@@ -2337,5 +2339,14 @@ mod tests {
             let status = sc.lines().last().unwrap_or("");
             assert!(status.contains("ready"), "width {width}: {status}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cost_format_tests {
+    #[test]
+    fn an_empty_sum_is_not_negative() {
+        assert_eq!(super::fmt_cost(std::iter::empty::<f64>().sum()), "$0.000");
+        assert_eq!(super::fmt_cost(12.345), "$12.35");
     }
 }
