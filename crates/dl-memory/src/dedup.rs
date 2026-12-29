@@ -1,8 +1,8 @@
 //! Near-duplicate check for learnings: compares what two facts say, not their boilerplate.
 //!
 //! Facts written by agents share a lot of wording that says nothing about the fact itself:
-//! versions ("deeplake 0.1.0"), dates, commit hashes, "verified on <host>". A keyword search over
-//! that flagged distinct facts about one tool as duplicates. Both measures here first remove it:
+//! versions ("deeplake 0.1.0"), dates, commit hashes, "verified on <host>". Both measures here
+//! first remove it:
 //! word overlap (Jaccard) without a model, cosine similarity of embeddings with one (callers embed
 //! `clean()` text). Thresholds are tuned with `deeplake eval dedup`.
 

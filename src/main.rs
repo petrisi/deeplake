@@ -200,7 +200,7 @@ fn memory_config(cfg: &config::Config, mock: bool) -> dl_core::MemoryConfig {
 }
 
 /// Core settings per agent: primaries and standalone sessions have memory, workers only write a
-/// digest when dismissed; standalone sessions get one-shot subagents, as in qwenlake.
+/// digest when dismissed; standalone sessions get one-shot subagents.
 fn project_factory(cfg: Arc<config::Config>, model: String, effort: Option<String>, mock: bool, sessions_dir: Option<std::path::PathBuf>) -> dl_engine::ConfigFactory {
     Arc::new(move |spec: &dl_engine::AgentSpec| {
         let reg = models::registry();
@@ -239,11 +239,9 @@ fn subagent_parallel(cfg: &config::Config, sub: &str) -> usize {
     config::endpoints(cfg).get(&ep).and_then(|e| e.slots).unwrap_or(1)
 }
 
-/// Session logs keep everything verbatim (commands, output, anything a command printed), so
-/// deeplake's data and cache folders are kept private to the user on Unix: `0700` on the
-/// `deeplake` folder itself makes everything below it (sessions, artifacts, knowledge, history
-/// index) unreachable for other local users, whatever the umask made the files. A missing folder
-/// is created 0700; Windows' per-user folders are private already.
+/// Unix: deeplake's data and cache folders are `0700` (created so if missing): session logs,
+/// artifacts and knowledge below them stay private whatever the umask. Windows' per-user folders
+/// are private already.
 fn private_data_dirs() {
     #[cfg(unix)]
     {

@@ -319,7 +319,7 @@ mod tests {
         let n = clean_name(&long);
         assert_eq!(n, format!("{}.png", "x".repeat(NAME_MAX)));
         // a copy's path inside a typical Windows artifacts folder stays far below 260 characters
-        let win = format!(r"C:\Users\someone-with-a-long-name\AppData\Local\deeplake\artifacts\20261209-083820-b01ba1efb4ca\images\{}-{n}", "0".repeat(HASH_LEN));
+        let win = format!(r"C:\Users\someone-with-a-long-name\AppData\Local\deeplake\artifacts\20260101-000000-000000000000\images\{}-{n}", "0".repeat(HASH_LEN));
         assert!(win.len() < 200, "{}", win.len());
         assert!(is_copy(&format!("/x/images/{}-a.png", "0123456789abcdef")));
         assert!(is_copy(&format!(r"C:\x\images\{}-a.png", "0123456789abcdef")) == cfg!(windows));

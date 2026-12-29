@@ -117,7 +117,7 @@ pub fn loaded_from_log(entries: &[Entry]) -> Vec<Loaded> {
 }
 
 /// Semantic matches within this cosine distance of the best one are shown; weaker ones are left
-/// out (measured on the pack's retrieval eval: 0.05 cut no correct skill, 5 → 2.9 results shown).
+/// out.
 pub const SEARCH_TAIL_MARGIN: f32 = 0.05;
 
 /// Drop results far below the best match (always keeps the best).

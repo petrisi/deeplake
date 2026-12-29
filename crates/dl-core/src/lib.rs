@@ -127,7 +127,7 @@ pub struct CoreConfig {
     pub keep_recent_tokens: u64,
     /// How long the provider's prompt cache is assumed to last after a request (seconds). A
     /// request after a longer pause is uncached anyway, so pending skill unloads are applied then.
-    /// Default 1200 (not yet measured on DeepSeek).
+    /// Default 1200.
     pub cache_ttl_secs: u64,
     /// Run independent calls of one reply at the same time (reads).
     pub parallel_tools: bool,
@@ -771,9 +771,7 @@ impl Agent {
         let opts = dl_memory::SearchOpts { project: Some(self.project.clone()), exclude_session: Some(self.log.id.clone()), limit: 3, qvec };
         let (s, l) = m.search(&q, &opts);
         drop(guard);
-        // Only sessions with a digest: without one the hint is a bare title + pointer, which
-        // doesn't change behaviour (qwenlake's history eval) and points at short or failed
-        // sessions (fewer than 2 turns are never digested).
+        // Only sessions with a digest (sessions of fewer than 2 turns are never digested).
         let s: Vec<_> = s.into_iter().filter(|h| h.digest).collect();
         // Dense: hint only if the best item reaches the gate, and include only items close to it
         // (eval/history: fewer false hints and less noise than a flat threshold). Keyword-only: BM25 score.
@@ -2092,8 +2090,8 @@ mod tests {
 
     #[tokio::test]
     async fn each_agent_core_gives_its_shell_its_own_session_env() {
-        // Regression: the session env was one process-wide global, so a core started later (a
-        // subagent) replaced the earlier core's DEEPLAKE_SESSION_ID / DEEPLAKE_ARTIFACTS.
+        // A core started later (a subagent) must not replace an earlier core's
+        // DEEPLAKE_SESSION_ID / DEEPLAKE_ARTIFACTS.
         let (da, db) = (std::env::temp_dir().join(format!("dl-env-a-{}", new_id())), std::env::temp_dir().join(format!("dl-env-b-{}", new_id())));
         let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
         let (mut ca, mut cb) = (cfg(), cfg());
@@ -2371,8 +2369,7 @@ mod tests {
 
     #[tokio::test]
     async fn viewed_images_are_kept_as_they_were_seen() {
-        // Regression (session 20261209-083820): an image file overwritten after it was viewed
-        // changed every earlier view of it, because the history held only the path.
+        // An image file overwritten after it was viewed must not change earlier views of it.
         let d = std::env::temp_dir().join(format!("dl-view-{}", new_id()));
         std::fs::create_dir_all(&d).unwrap();
         let img = d.join("09-bars.png");
@@ -2601,11 +2598,9 @@ mod tests {
         c.keep_recent_tokens = 10;
         let mut h = spawn(p, c);
         for i in 0..4 {
-            // Bulk comes from command output (as in real sessions), not from user text.
-            // (PowerShell has no `seq`; it only worked where Git's tools were on PATH.)
+            // Bulk comes from command output, not from user text.
             h.commands.send(Command::UserShell(if cfg!(windows) { "1..3000" } else { "seq 1 3000" }.into())).unwrap();
-            // The output joins the context when the shell finishes. Prompting before that
-            // made the turn miss it (the flaky Windows failure: no compaction in 4 rounds).
+            // The output joins the context when the shell finishes: wait for it before prompting.
             let mut joined = false;
             while let Ok(Some(e)) = tokio::time::timeout(SHELL_EVENT_WAIT, h.events.recv()).await {
                 if matches!(e, Event::Context { .. }) {

@@ -93,8 +93,7 @@ impl Jobs {
         let jobs = self.clone();
         tokio::spawn(async move {
             let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
-            // Straight to the shell runner: `execute` caps timeouts at the foreground maximum
-            // (1800 s), which used to end every job after 30 minutes.
+            // Straight to the shell runner: `execute` caps timeouts at the foreground maximum.
             let run = tools::run_shell(&cmd, &ctx, timeout, cancel.clone(), ptx);
             tokio::pin!(run);
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();

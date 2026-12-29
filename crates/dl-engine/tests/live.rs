@@ -239,7 +239,7 @@ async fn live_code_team_with_worktrees() {
 async fn live_primary_asks_before_spawning() {
     let model = std::env::var("DL_LIVE_MODEL").unwrap_or_else(|_| "deepseek-v4-pro".into());
     let dir = std::env::temp_dir().join(format!("dl-live-ask-{}", dl_core::log::new_id()));
-    // Strict: an agent that tries to install software (it did: winget) gets an approval, denied below.
+    // Strict: an agent that tries to install software gets an approval, denied below.
     let factory = live_factory_mode(&model, &dir.join("sessions"), dl_core::safety::Mode::Strict);
     let (eng, mut rx) = dl_engine::start(provider(), factory, Store::new(dir.join("ws")));
     eng.set_paused(false);

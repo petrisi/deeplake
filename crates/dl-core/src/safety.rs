@@ -264,7 +264,7 @@ pub fn split_shell(s: &str, depth: usize, shell: ShellKind) -> Vec<Vec<String>> 
             }
             // PowerShell: `( … )` / `@( … )` as an argument is an expression whose value we can't
             // know: the argument is unresolved, and what runs inside is checked as commands.
-            // (At the start of a command, `(` keeps separating, as before.)
+            // (At the start of a command, `(` keeps separating.)
             '(' if pwsh && (in_word || !words.is_empty()) => {
                 let end = close_paren(i + 1);
                 let inner: String = chars[i + 1..end.min(chars.len())].iter().collect();
@@ -1249,8 +1249,7 @@ mod tests {
     #[test]
     fn corpus_powershell_blocks_and_assignments() {
         // Script blocks written without spaces (`if($x){…}`, `&{…}`, `% {…}`, `try {…} catch {…}`)
-        // and assignments (`$null = Remove-Item …`) passed unchecked before (review: the bash
-        // compound-command bypass, BBS #471, checked on the PowerShell side).
+        // and assignments (`$null = Remove-Item …`) are checked.
         let ps = |c: &str| check(c, ShellKind::Pwsh, &Ctx { cwd: PathBuf::from(r"C:\Users\u\proj"), home: PathBuf::from(r"C:\Users\u"), mode: Mode::Standard, allow: vec![], confirm: vec![], git_dirty: Box::new(|| false) }).level;
         for (c, want) in [
             (r#"Remove-Item -Recurse -Force C:\"#, B),
@@ -1330,7 +1329,7 @@ mod tests {
         assert_eq!(ps(r#"Get-Content .\mcp.json"#), A);
     }
 
-    /// Bypasses found by the harness review (2026-12-07) and their harmless neighbours.
+    /// Known bypasses and their harmless neighbours.
     #[test]
     fn corpus_powershell_review_gaps() {
         let ps = |c: &str| check(c, ShellKind::Pwsh, &Ctx { cwd: PathBuf::from(r"C:\Users\u\proj"), home: PathBuf::from(r"C:\Users\u"), mode: Mode::Standard, allow: vec![], confirm: vec![], git_dirty: Box::new(|| false) }).level;

@@ -1,6 +1,5 @@
-//! Hybrid-ready search over sections of documents (skills now; sessions, learnings later).
-//! Stage 1 (M2a): BM25 via tantivy with a code-aware, stemmed tokenizer.
-//! Dense vectors and reranking plug in at `search` (M2b) without changing callers.
+//! Search over sections of documents: BM25 via tantivy with a code-aware, stemmed tokenizer.
+//! Dense vectors and reranking plug in at `search`.
 
 pub mod hybrid;
 pub mod tokenizer;
@@ -328,7 +327,7 @@ mod tests {
         add(&mut ix, "unix", "coreutils", "Unix commands on Windows: tail -f, rm -rf", "Follow a log: tail -f f; delete: rm -rf d");
         add(&mut ix, "logs", "log-analysis", "Read log files", "Count errors in a log file");
         ix.commit().unwrap();
-        // "-f" and "-rf" used to be parsed as NOT f / NOT rf, removing the document that has them.
+        // "-f" and "-rf" are words, not exclusions.
         let h = ix.search("tail -f a log file", None, 3).unwrap();
         assert!(h.iter().any(|x| x.parent == "unix"), "{:?}", h.iter().map(|x| &x.parent).collect::<Vec<_>>());
         assert_eq!(ix.search("rm -rf a folder", None, 3).unwrap()[0].parent, "unix");

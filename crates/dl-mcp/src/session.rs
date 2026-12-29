@@ -133,8 +133,7 @@ impl Pool {
             if let Some(secs) = s.timeout {
                 t.call = std::time::Duration::from_secs(secs);
             }
-            // Started once per session, so allow a slow first start: heavy Python servers took
-            // 42 s on a cold Windows start (antivirus scanning a new environment).
+            // Started once per session, so allow a slow first start.
             t.connect = SESSION_CONNECT_TIMEOUT;
             let conn = client::connect_with_log_dir(&s, t, &self.log_dir).await?;
             self.note(&mut notes, format!("started MCP server '{}' for this session ({}); it keeps its state until the session ends or `deeplake mcp stop {}`", s.name, s.describe(), s.name));

@@ -1,4 +1,4 @@
-//! Built-in tools (P1: `shell`, `read`). `edit`, `write`, `skill`, `agent` arrive in later prototypes.
+//! Built-in tools: `shell`, `read`, `edit`, `write` (`skill` and `agent` live in the core).
 
 use dl_provider::ToolDef;
 use serde_json::{Value, json};
@@ -526,8 +526,8 @@ async fn kill_tree(pid: Option<u32>) {
     }
 }
 /// Windows: `taskkill /T` stops the command with its child processes. Its report ("SUCCESS:
-/// The process with PID …") must not reach deeplake's own terminal (it was printed over the
-/// TUI), and it gets no console window of its own.
+/// The process with PID …") must not reach deeplake's own terminal, and it gets no console
+/// window of its own.
 #[cfg(not(unix))]
 async fn kill_tree(pid: Option<u32>) {
     if let Some(pid) = pid {
@@ -803,13 +803,13 @@ mod stop_tests {
     use super::*;
 
     /// A command stopped by cancel or timeout was killed with its children: the result must not
-    /// claim that it finished and left background processes running (#525).
+    /// claim that it finished and left background processes running.
     #[tokio::test]
     async fn stopped_commands_get_no_lingering_note() {
         let ctx = ToolCtx::new(ShellKind::platform_default());
         let long = if cfg!(windows) { "'started'; Start-Sleep 30" } else { "echo started; sleep 30" };
         for _ in 0..5 {
-            // the false note came from a random choice between two ready branches: repeat
+            // which of two ready branches wins is random: repeat
             let (tx, _rx) = mpsc::unbounded_channel();
             let cancel = CancellationToken::new();
             let c2 = cancel.clone();
@@ -839,7 +839,7 @@ mod stop_tests {
     }
 
     /// Windows: cancelling must not print taskkill's "SUCCESS: The process with PID …" lines into
-    /// deeplake's terminal (they appeared over the TUI). Runs the helper below in a child test
+    /// deeplake's terminal. Runs the helper below in a child test
     /// process and checks what reached that process's own stdout/stderr.
     #[cfg(windows)]
     #[test]
@@ -965,7 +965,7 @@ mod output_decoding_tests {
 
     #[tokio::test]
     async fn invalid_utf8_does_not_end_the_output() {
-        // A line in another encoding used to stop the reader: everything after it was lost.
+        // A line in another encoding doesn't stop the reader.
         let cmd = if cfg!(windows) {
             "$o = [Console]::OpenStandardOutput(); $o.Write([byte[]](0x61,0x0a,0x84,0x0a,0x62,0x0a), 0, 6); $o.Flush()"
         } else {
@@ -1061,7 +1061,7 @@ mod output_decoding_tests {
             ("cmd /c exit 5", "5"),
             ("cmd /c exit 0", "0"),
             ("cmd /c exit 5; 'then text'", "0"),
-            ("Get-Item K:\\definitely-not-here-ql", "1"),
+            ("Get-Item Z:\\definitely-not-here", "1"),
             ("cmd /c exit 4; exit 3", "3"),
             ("'just text'", "0"),
         ] {

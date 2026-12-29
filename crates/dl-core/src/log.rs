@@ -353,8 +353,8 @@ mod tests {
 
     #[test]
     fn images_travel_in_their_tool_result() {
-        // No user-role message after tool results: an unlabelled one there read as the user
-        // speaking ("the user resent the request", session 20261209-083820).
+        // No user-role message after tool results: an unlabelled one there reads as the user
+        // speaking.
         let img = |c: &str, id: &str, p: &str| Entry::ToolResult { id: id.into(), call_id: c.into(), name: "read".into(), output: format!("Image {p}"), is_error: false, diff: None, images: vec![p.into()] };
         let entries = vec![
             Entry::User { id: "u1".into(), text: "look".into(), source: UserSource::Typed, images: vec![] },
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(resumed_with_tail(format!("{whole}\n").as_bytes()), ["s", "last", "next"]);
         assert_eq!(resumed_with_tail(whole.as_bytes()), ["s", "last", "next"]);
         assert_eq!(resumed_with_tail(br#"{"type":"user","text":"#), ["s", "next"]);
-        // Cut inside a character: used to make the whole session unreadable.
+        // Cut inside a character.
         let cut = whole.find('ä').unwrap() + 1;
         assert_eq!(resumed_with_tail(&whole.as_bytes()[..cut]), ["s", "next"]);
     }

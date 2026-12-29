@@ -47,7 +47,7 @@ pub enum EvalCmd {
         #[arg(long)]
         compare: Option<String>,
     },
-    /// Skill-hint eval: which skills would be suggested for each message (old vs new rule, sweep).
+    /// Skill-hint eval: which skills would be suggested for each message (score-only rule vs the hint rule, sweep).
     Hints {
         /// Message set (TOML: [[case]] text, expect = [...], optional).
         #[arg(long, default_value = "eval/hints/messages.toml")]
@@ -398,7 +398,7 @@ struct HintSet {
     case: Vec<HintCase>,
 }
 
-/// `deeplake eval hints`: compare the old score-only rule with `dl_core::hints::select`.
+/// `deeplake eval hints`: compare the score-only rule with `dl_core::hints::select`.
 fn eval_hints(set: &std::path::Path, verbose: bool, cfg: &Config) -> anyhow::Result<()> {
     use dl_core::hints::{self, HintConfig};
     let cases: HintSet = toml::from_str(&std::fs::read_to_string(set).map_err(|e| anyhow::anyhow!("{}: {e}", set.display()))?)?;
