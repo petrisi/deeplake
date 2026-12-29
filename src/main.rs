@@ -168,7 +168,6 @@ fn base_core_config(cfg: &config::Config, model: &str, effort: Option<String>, c
         keep_recent_tokens: cfg.keep_recent_tokens.unwrap_or(20_000),
         cache_ttl_secs: cfg.cache_ttl_secs.unwrap_or(1200),
         parallel_tools: cfg.parallel_tools.unwrap_or(true),
-        tool_concurrency: cfg.tool_concurrency.unwrap_or(3),
         skills: Some(Arc::new(library)),
         skill_hint_min_score: if cfg.skill_hints.unwrap_or(true) { Some(cfg.skill_hint_min_score.unwrap_or(skillcmd::DEFAULT_HINT_SCORE)) } else { None },
         embeddings: embedcfg::config(cfg),

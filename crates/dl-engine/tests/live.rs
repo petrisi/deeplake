@@ -33,7 +33,6 @@ fn live_factory_mode(model: &str, sessions: &std::path::Path, mode: dl_core::saf
         keep_recent_tokens: 20_000,
         cache_ttl_secs: 1200,
         parallel_tools: true,
-        tool_concurrency: 3,
         skills: None,
         skill_hint_min_score: None,
         memory: None,

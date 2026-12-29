@@ -1380,7 +1380,6 @@ mod tests {
             keep_recent_tokens: 20_000,
             cache_ttl_secs: 300,
             parallel_tools: true,
-            tool_concurrency: 3,
             skills: None,
             skill_hint_min_score: None,
             memory: None,

@@ -137,7 +137,6 @@ pub struct App {
     /// Shutdown requested; waiting for the core (exit digest).
     pub exiting: bool,
     pub exited: bool,
-    /// Voice action requested by a key or command (handled by the UI loop).
     jobs: std::collections::BTreeMap<u32, dl_core::jobs::JobInfo>,
     /// Images to send with the next message.
     attachments: Vec<String>,
@@ -1953,7 +1952,6 @@ mod tests {
             keep_recent_tokens: 20_000,
             cache_ttl_secs: 300,
             parallel_tools: true,
-            tool_concurrency: 3,
             skills: None,
             skill_hint_min_score: None,
             memory: None,
@@ -2090,14 +2088,14 @@ mod tests {
     }
 
     #[test]
-    fn renders_generated_image_inline_and_in_side_pane() {
+    fn renders_an_artifact_image_inline_and_in_side_pane() {
         let img = std::env::temp_dir().join(format!("dl-ui-img-{}.png", std::process::id()));
         image::RgbImage::from_pixel(64, 64, image::Rgb([220, 30, 30])).save(&img).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(tx, "deepseek-flash".into(), "mock".into());
         app.picker = Some(ratatui_image::picker::Picker::halfblocks());
         let mut term = Terminal::new(TestBackend::new(110, 40)).unwrap();
-        app.on_core(Event::ToolStarted { call_id: "g1".into(), name: "shell".into(), arguments: r#"{"command":"deeplake gen image \"red square\""}"#.into() });
+        app.on_core(Event::ToolStarted { call_id: "g1".into(), name: "shell".into(), arguments: r#"{"command":"deeplake web images \"red square\" --download 1"}"#.into() });
         app.on_core(Event::ToolFinished { call_id: "g1".into(), is_error: false, output: format!("[artifact] {}\n1 image(s)\n[exit code: 0]", img.display()), diff: None });
         term.draw(|f| app.draw(f)).unwrap();
         let sc = screen(&term);

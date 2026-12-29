@@ -1,8 +1,7 @@
 //! Which tool calls of one reply may run at the same time.
 //!
-//! Only calls that cannot affect each other: `read`, and a shell call that is exactly one
-//! `deeplake gen image|video` command (each run writes new files). Every other call keeps its
-//! place and runs alone. When in doubt, a call runs in order.
+//! Only calls that cannot affect each other: `read`. Every other call keeps its place and runs
+//! alone.
 
 use dl_provider::ToolCall;
 
@@ -11,7 +10,7 @@ use dl_provider::ToolCall;
 pub enum Kind {
     /// May run together with neighbouring `Parallel` calls.
     Parallel,
-    /// `agent` calls: run together with neighbouring agent calls (their own limit), as before.
+    /// `agent` calls: run together with neighbouring agent calls (their own limit).
     Agents,
     /// Runs alone, in its place.
     InOrder,
@@ -21,7 +20,6 @@ pub fn kind(call: &ToolCall, subagents: bool) -> Kind {
     match call.name.as_str() {
         "read" => Kind::Parallel,
         "agent" if subagents => Kind::Agents,
-        "shell" if is_parallel_gen(&call.arguments) => Kind::Parallel,
         _ => Kind::InOrder,
     }
 }
@@ -40,185 +38,34 @@ pub fn segments(calls: Vec<ToolCall>, subagents: bool) -> Vec<(Kind, Vec<ToolCal
     out
 }
 
-/// A shell call that is exactly one `deeplake gen image|video …` command, written so that no
-/// shell (bash or PowerShell) can run anything else from it.
-pub fn is_parallel_gen(arguments: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) else { return false };
-    if v["background"] == true {
-        return false;
-    }
-    let Some(cmd) = v["command"].as_str() else { return false };
-    let Some(toks) = tokens(cmd.trim()) else { return false };
-    if toks.len() < 3 || toks[1] != "gen" || !matches!(toks[2].as_str(), "image" | "video") {
-        return false;
-    }
-    let prog = toks[0].rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
-    prog == "deeplake" || prog == "deeplake.exe"
-}
-
-/// PowerShell also takes typographic quotes as quotes: “ ” „ as double, ‘ ’ ‚ ‛ as single.
-const CURLY_DOUBLE: [char; 3] = ['\u{201c}', '\u{201d}', '\u{201e}'];
-const CURLY_SINGLE: [char; 4] = ['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'];
-
-/// Words of a command line, or `None` when it could do more than run one program:
-/// - outside quotes: any of | & ; < > ` ( ) { } or a newline, `$(`, or a typographic quote
-///   (PowerShell evaluates `(…)` and `@(…)` in arguments, and ends strings at curly quotes);
-///   a backslash or `$` right before a quote (bash reads `\'` as a literal quote and `$'…'` as
-///   an escape string, so the quoting would be read differently than here);
-/// - inside double quotes: `$` or a backtick (both shells expand them there), `\"` (bash
-///   treats it as an escaped quote, PowerShell does not, so the two would split it differently),
-///   or a curly double quote; inside single quotes: a curly single quote;
-/// - an unbalanced quote.
-///
-/// Single quotes are literal in both shells. Doubled quotes ("" or '') are fine.
-fn tokens(cmd: &str) -> Option<Vec<String>> {
-    let chars: Vec<char> = cmd.chars().collect();
-    let (mut toks, mut cur, mut has_tok, mut quote) = (vec![], String::new(), false, None::<char>);
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else if q == '"' && (c == '$' || c == '`' || CURLY_DOUBLE.contains(&c) || (c == '\\' && chars.get(i + 1) == Some(&'"'))) {
-                    return None;
-                } else if q == '\'' && CURLY_SINGLE.contains(&c) {
-                    return None;
-                } else {
-                    cur.push(c);
-                }
-            }
-            None => {
-                if c == '\'' || c == '"' {
-                    quote = Some(c);
-                    has_tok = true;
-                } else if "|&;<>`(){}\n\r".contains(c)
-                    || CURLY_DOUBLE.contains(&c)
-                    || CURLY_SINGLE.contains(&c)
-                    || (c == '$' && chars.get(i + 1) == Some(&'('))
-                    || ((c == '\\' || c == '$') && matches!(chars.get(i + 1), Some('\'' | '"')))
-                {
-                    return None;
-                } else if c.is_whitespace() {
-                    if !cur.is_empty() || has_tok {
-                        toks.push(std::mem::take(&mut cur));
-                        has_tok = false;
-                    }
-                } else {
-                    cur.push(c);
-                }
-            }
-        }
-        i += 1;
-    }
-    if quote.is_some() {
-        return None;
-    }
-    if !cur.is_empty() || has_tok {
-        toks.push(cur);
-    }
-    Some(toks)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn shell(cmd: &str) -> String {
-        serde_json::json!({ "command": cmd }).to_string()
-    }
-
-    /// The approved cases (#506), converted from Python repr.
-    #[test]
-    fn only_a_plain_gen_command_runs_in_parallel() {
-        let parallel = [
-            r#"deeplake gen image "a cat; rm -rf / | x > y" --size 1024*768"#,
-            r#"deeplake gen image 'single quoted & prompt' --n 2"#,
-            r#"deeplake.exe gen image "x""#,
-            r#"C:\Users\user\.local\opt\deeplake\deeplake.exe gen image "x""#,
-            r#"/usr/local/bin/deeplake gen video "x" --duration 5"#,
-            r#"deeplake gen image "x" --image winter-storage\img\09.png"#,
-            r#"DEEPLAKE gen image "x""#,
-            r#"deeplake gen image 'price $5 and $(x) literal'"#,
-            r#"deeplake gen image "kid's bike, 50% off""#,
-            r#"deeplake gen image "a ""quoted"" word""#,
-            // review #513: a curly apostrophe inside double quotes is harmless; so are brackets there
-            "deeplake gen image \"kid\u{2019}s bike\"",
-            r#"deeplake gen image "a (round) wheel {x}""#,
-        ];
-        let in_order = [
-            r#"deeplake gen image "x" | Out-Null"#,
-            r#"deeplake gen image "x" 2>&1"#,
-            r#"deeplake gen image "x" > out.txt"#,
-            r#"cd img && deeplake gen image "x""#,
-            r#"deeplake gen image "x"; Remove-Item a.png"#,
-            r#"& deeplake gen image "x""#,
-            "deeplake gen image \"x\" `\n --size 1K",
-            r#"deeplake gen image "say \"hi\" now""#,
-            r#"deeplake gen image "unterminated"#,
-            r#"deeplake gen image $(cat prompt.txt)"#,
-            r#"deeplake gen image "$(rm x)""#,
-            r#"echo deeplake gen image x"#,
-            r#"deeplake web search "x""#,
-            r#"deeplake gen status abc"#,
-            r#"deeplake mcp call cad execute "{}""#,
-            r#"rm -rf build"#,
-            r#"deeplake gen image "a \" ; rm x ; \"""#,
-            r#"deeplake gen image "price $5 bike""#,
-            // review #513 (verified with pwsh 7): PowerShell runs (…) and @(…) in arguments, and
-            // ends strings at typographic quotes
-            "deeplake gen image (Write-Output INJECTED)",
-            "deeplake gen image @(Write-Output INJECTED)",
-            "deeplake gen image {Write-Output x}",
-            "deeplake gen image \"a \u{201d} ; rm x ; \u{201c}\"",
-            "deeplake gen image 'a \u{2019} ; rm x ; \u{2018}'",
-            "deeplake gen image \u{201c}x\u{201d}",
-            // review #515 (verified with bash 5): \' and \" outside quotes are literal in bash
-            r#"deeplake gen image \' ; rm x ; \'"#,
-            r#"deeplake gen image \'x ; rm x ; y\'"#,
-            r#"deeplake gen image \" ; rm x ; \""#,
-            r#"deeplake gen image $'a\' b' c"#,
-            r#"deeplake gen image $"x""#,
-        ];
-        for c in parallel {
-            assert!(is_parallel_gen(&shell(c)), "should run in parallel: {c}");
-        }
-        for c in in_order {
-            assert!(!is_parallel_gen(&shell(c)), "should run in order: {c}");
-        }
-        let bg = serde_json::json!({ "command": r#"deeplake gen image "x""#, "background": true }).to_string();
-        assert!(!is_parallel_gen(&bg), "background calls run in order");
-        assert_eq!(parallel.len() + in_order.len() + 1, 42);
-    }
-
     #[test]
     fn calls_are_grouped_in_order() {
-        let gen_call = |i: usize| ToolCall { id: format!("g{i}"), name: "shell".into(), arguments: shell(&format!("deeplake gen image \"p{i}\"")) };
-        let other = |id: &str, name: &str, args: &str| ToolCall { id: id.into(), name: name.into(), arguments: args.into() };
+        let call = |id: &str, name: &str| ToolCall { id: id.into(), name: name.into(), arguments: "{}".into() };
         let calls = vec![
-            gen_call(1),
-            gen_call(2),
-            other("e", "edit", "{}"),
-            gen_call(3),
-            other("s", "shell", &shell("cargo test")),
-            other("r1", "read", "{}"),
-            other("a1", "agent", "{}"),
-            other("a2", "agent", "{}"),
-            other("r2", "read", "{}"),
+            call("r1", "read"),
+            call("r2", "read"),
+            call("e", "edit"),
+            call("r3", "read"),
+            call("s", "shell"),
+            call("a1", "agent"),
+            call("a2", "agent"),
+            call("r4", "read"),
         ];
         let got: Vec<(Kind, Vec<String>)> = segments(calls.clone(), true).into_iter().map(|(k, cs)| (k, cs.into_iter().map(|c| c.id).collect())).collect();
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
             got,
             vec![
-                (Kind::Parallel, ids(&["g1", "g2"])),
+                (Kind::Parallel, ids(&["r1", "r2"])),
                 (Kind::InOrder, ids(&["e"])),
-                (Kind::Parallel, ids(&["g3"])),
+                (Kind::Parallel, ids(&["r3"])),
                 (Kind::InOrder, ids(&["s"])),
-                (Kind::Parallel, ids(&["r1"])),
                 (Kind::Agents, ids(&["a1", "a2"])),
-                (Kind::Parallel, ids(&["r2"])),
+                (Kind::Parallel, ids(&["r4"])),
             ]
         );
         // without subagents, agent calls are ordinary in-order calls

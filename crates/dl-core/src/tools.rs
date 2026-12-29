@@ -64,8 +64,7 @@ pub fn definitions(shell: ShellKind) -> Vec<ToolDef> {
             description: format!(
                 "Run a command in {} in the session working directory. Non-interactive (no stdin). Returns combined stdout/stderr and exit code. \
                  Use for builds, git, package managers, system inspection, and the `deeplake` CLI. \
-                 Default timeout 120 s (max 1800); with `background`, default 7200 s (max 86400). \
-                 Several `deeplake gen` calls sent in one reply run in parallel; all other calls run in order.",
+                 Default timeout 120 s (max 1800); with `background`, default 7200 s (max 86400).",
                 shell.label()
             ),
             parameters: json!({
