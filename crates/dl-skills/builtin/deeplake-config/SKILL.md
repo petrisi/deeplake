@@ -26,7 +26,7 @@ model = "deepseek-v4-pro"     # default model (else registry role "main")
 effort = "high"              # low | high | max; sent only if the model supports it
 shell = "bash"               # bash | pwsh
 sessions_dir = "/path"       # session logs
-compact_at = 160000          # auto-compaction threshold (tokens)
+compact_at = 400000          # auto-compaction threshold (tokens)
 keep_recent_tokens = 20000   # recent context kept verbatim after compaction
 skill_dirs = ["~/src/my-skills"]   # extra user skill libraries
 skill_hints = true           # suggest matching skills when a turn starts
@@ -54,9 +54,9 @@ default_effort = "low"     # changes one field of the built-in entry
 main = "deepseek-flash"    # use Flash for the main agent
 ```
 
-Roles: `main`, `compact`, `subagent`, `digest`, `embed` (none built in; an OpenAI-compatible
-`/v1/embeddings` model on another endpoint enables semantic search).
-`deepseek-v4-pro` has no vision: images reach the model only on `deepseek-flash`.
+Roles: `main`, `compact`, `subagent`, `digest`, `vision`. `deepseek-v4-pro` has no image
+input: the `vision` model (`deepseek-flash`) describes images for it. Semantic search uses local
+embedding models (`deeplake models install`).
 
 ## Verifying changes
 

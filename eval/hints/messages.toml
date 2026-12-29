@@ -12,9 +12,6 @@ text = "summarize the tools available to you"
 [[case]]
 text = "list the skills available to you"
 [[case]]
-text = "test image-generation skill"
-expect = ["image-generation"]
-[[case]]
 text = "are you able to show me the image"
 [[case]]
 text = "What is five plus five."
@@ -25,17 +22,7 @@ text = "describe this picture @https://example.org/avatar.png"
 [[case]]
 text = "test background job by starting few long running tasks (sleep 10 etc is fine)"
 [[case]]
-text = "load qwencloud-account and summarize what it entails"
-expect = ["qwencloud-account"]
-[[case]]
-text = "check if the qwencloud CLI is installed, if not, install it."
-expect = ["qwencloud-account"]
-[[case]]
 text = "yes check, if not, give me command I need to execute to start the sign in process"
-[[case]]
-text = "completed, pull my account status and summarize"
-expect = ["qwencloud-account"]
-optional = true
 [[case]]
 text = "load skill for screen capturing, test it, review it. is it missing something? is it clear? is it understandable?"
 expect = ["screen-capture"]
@@ -69,28 +56,17 @@ text = "Proceed to step 3"
 [[case]]
 text = "proceed with AI first"
 [[case]]
-text = "proceed with art/sound pass. use the art style of the original as inspiration."
-expect = ["image-generation"]
-optional = true
-[[case]]
 text = "proceed as proposed"
 [[case]]
 text = "I am doing user testing. During gameplay when I select build carnage I get something in the console that looks like a placeholder"
 [[case]]
 text = "do an improvement pass on the city sprites."
-expect = ["image-processing", "image-generation"]
-optional = true
-[[case]]
-text = "add tutorial in the main menu, which explains how to get a nuke ready and how the game loop progresses. use imagery of your own making"
-expect = ["image-generation"]
+expect = ["image-processing"]
 optional = true
 [[case]]
 text = "Missile and warhead icons on the main screen are not evenly distributed; missiles are left aligned with empty space on the right"
 [[case]]
 text = "apply it"
-[[case]]
-text = "Rename the title in the game. Commit. Test generating the town and city icons as images using image generation, compare to the procedural ones"
-expect = ["image-generation"]
 [[case]]
 text = "let me see them, if I agree that procedural wins, I will tell you to revert."
 [[case]]
@@ -161,15 +137,6 @@ expect = ["tui-testing"]
 [[case]]
 text = "search the web for the latest ratatui release notes"
 expect = ["web-search"]
-[[case]]
-text = "generate an illustration of a lighthouse at night"
-expect = ["image-generation"]
-[[case]]
-text = "read this text aloud as an mp3"
-expect = ["speech-audio"]
-[[case]]
-text = "how many credits are left on my token plan"
-expect = ["qwencloud-account"]
 [[case]]
 text = "record a short screen video of the bug for the issue"
 expect = ["screen-capture"]

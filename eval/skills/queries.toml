@@ -162,22 +162,6 @@ query = "the CI job fails only on the build server, how do I see the log"
 expect = "github-actions-ci"
 
 [[case]]
-query = "draw a picture of a lighthouse at dusk"
-expect = "image-generation"
-
-[[case]]
-query = "create an illustration for the blog post header"
-expect = "image-generation"
-
-[[case]]
-query = "read this text out loud"
-expect = "text-to-speech"
-
-[[case]]
-query = "make an mp3 narration of my notes"
-expect = "text-to-speech"
-
-[[case]]
 query = "the server is slow and the CPU is pegged, find the hot code path"
 expect = "linux-performance-profiling"
 

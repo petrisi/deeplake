@@ -8,7 +8,7 @@ recorded_on:
   os: linux
   session: ''
   at: 2026-11-20T10:00:00Z
-  model: qwen4-max
+  model: deepseek-v4-pro
   project: ''
 verified_at: 2026-11-20
 ---

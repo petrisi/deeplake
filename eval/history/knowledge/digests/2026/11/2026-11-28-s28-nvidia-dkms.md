@@ -11,7 +11,7 @@ cwd: /home/user/workstation
 host: ws
 started: 2026-11-28T09:00:00Z
 written: 2026-11-28T12:00:00Z
-model: qwen4-max
+model: deepseek-v4-pro
 covered: 12
 ---
 
